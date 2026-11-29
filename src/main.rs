@@ -263,6 +263,7 @@ fn main() {
                 vcek_pem,
                 snp_reference: reference_doc.as_ref(),
                 registry: registry_doc.as_ref(),
+                tdx_collateral: None,
                 registry_history: if hist.is_empty() {
                     None
                 } else {

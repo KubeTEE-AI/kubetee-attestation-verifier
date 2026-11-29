@@ -31,6 +31,12 @@
 //!      malformed/missing/inactive/mismatched/tampered pin. A reference
 //!      without the block is explicitly UNPINNED (legacy behavior preserved
 //!      only when the policy is absent).
+//!   7. **Machine identity (Intel TDX `PIID`)** — a versioned
+//!      (`kubetee.tdx-instance-identities/1`) per-record allowlist, evaluated
+//!      only after registry history/signature authentication and active
+//!      measurement selection. It consumes typed metadata from the caller's
+//!      already-successful Intel TDX/PCK verification path, never raw relay
+//!      claims or a boolean verification label.
 //!
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass.
@@ -42,6 +48,7 @@ pub mod exported_authenticator;
 pub mod kds;
 pub mod registry;
 pub mod snp;
+pub mod tdx_identity;
 
 pub use binding::{
     BindingError, KEY_ATTESTATION_TAG, POSSESSION_ALG, POSSESSION_INPUT, PURPOSE_V2,
@@ -55,13 +62,20 @@ pub use registry::{
     DeploymentConfigSurface, GENESIS_PREVIOUS, Record, RegistryError, SNP_MACHINE_IDENTITY_SCHEMA,
     SnpActiveIdentity, SnpIdentityCapture, SnpIdentityMatch, SnpMachineCustody, SnpMachineIdentity,
     SnpRevokedIdentity, TRANSITION_TAG, content_hash, match_any_active_record,
-    match_snp_machine_identity, match_snp_reference, match_snp_reference_with_identity,
-    registry_records, tdx_evidence_node, tdx_regs, transition_hash, verify_chain_links,
-    verify_deployment_config, verify_history, verify_registry_signature,
+    match_any_active_record_with_identity, match_snp_machine_identity, match_snp_reference,
+    match_snp_reference_with_identity, registry_records, tdx_evidence_node, tdx_regs,
+    transition_hash, verify_chain_links, verify_deployment_config, verify_history,
+    verify_registry_signature,
 };
 pub use snp::{
     SnpError, build_chain, chain_from_envelope, kds_product, verify_chain, verify_report_signature,
     verify_snp, verify_snp_from_chain,
+};
+pub use tdx_identity::{
+    TDX_IDENTITY_CAPTURE_SOURCE, TDX_MACHINE_IDENTITY_SCHEMA, TDX_PLATFORM_INSTANCE_ID_TYPE,
+    TdxActiveIdentity, TdxCollateralVerifier, TdxIdentityCapture, TdxIdentityMatch,
+    TdxIdentityPolicy, TdxMachineCustody, TdxMachineIdentity, TdxPckCa, TdxRevokedIdentity,
+    VerifiedTdxCollateral, extract_tdx_platform_instance_id, match_tdx_machine_identity,
 };
 
 /// The single entry point: run every check over a parsed envelope + the trust
@@ -94,6 +108,12 @@ pub struct VerifyInput<'a> {
     pub snp_reference: Option<&'a serde_json::Value>,
     /// The signed TDX registry doc (`tee-measurements-registry.json`).
     pub registry: Option<&'a serde_json::Value>,
+    /// Metadata returned by the caller's actual, successful Intel TDX/PCK
+    /// verification path. This is not parsed from relay JSON and has no
+    /// `verified` boolean: its type is the explicit post-verification boundary.
+    /// A TDX identity policy always fails closed when this is absent; optional
+    /// policy relaxes only a verified Processor CA's legitimate PIID absence.
+    pub tdx_collateral: Option<&'a VerifiedTdxCollateral>,
     /// Optional additional served registry revisions (ascending or unordered).
     /// When `Some`, the whole run is verified as one chain-linked history;
     /// when `None`, `registry` is verified as a single revision against its own
@@ -317,14 +337,41 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             Some(h) => h,
             None => single.as_slice(),
         };
-        match verify_history(docs, input.min_revision) {
-            Ok((version, transition)) => lines.push(format!(
-                "PASS registry-anti-rollback chain-links revision {version} \
-                 transition {transition} floor {:?}",
-                input.min_revision
-            )),
-            Err(e) => fail(&mut lines, format!("registry-anti-rollback: {e}")),
-        }
+        let history_verified = match verify_history(docs, input.min_revision) {
+            Ok((version, latest_content, latest_transition)) => {
+                let selected_version = registry.get("version").and_then(|value| value.as_u64());
+                let selected_links = verify_chain_links(registry);
+                match (selected_version, selected_links) {
+                    (Some(selected_version), Ok((content, transition, _)))
+                        if selected_version == version
+                            && content == latest_content
+                            && transition == latest_transition =>
+                    {
+                        lines.push(format!(
+                            "PASS registry-anti-rollback chain-links revision {version} \
+                         transition {transition} floor {:?}",
+                            input.min_revision
+                        ));
+                        true
+                    }
+                    (_, Ok(_)) => {
+                        fail(
+                            &mut lines,
+                            "registry-latest-binding: selected registry version, chain.content_hash, or chain.transition_hash does not match the verified latest history member".to_string(),
+                        );
+                        false
+                    }
+                    (_, Err(e)) => {
+                        fail(&mut lines, format!("registry-latest-binding: {e}"));
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                fail(&mut lines, format!("registry-anti-rollback: {e}"));
+                false
+            }
+        };
 
         // The registry's `records[]` are TDX BACKEND registers. A pure SNP
         // gateway envelope has none -- the SNP measurement match above is the
@@ -336,21 +383,64 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                 );
             }
             Some(tdx_ev) => {
-                if let Some(key) = input.signing_key_b64url {
-                    match verify_registry_signature(registry, key) {
-                        Ok(()) => lines.push("PASS registry-signature ed25519".to_string()),
-                        Err(e) => fail(&mut lines, format!("registry-signature: {e}")),
-                    }
+                let signature_check = input
+                    .signing_key_b64url
+                    .map(|key| verify_registry_signature(registry, key));
+                match &signature_check {
+                    Some(Ok(())) => lines.push("PASS registry-signature ed25519".to_string()),
+                    Some(Err(e)) => fail(&mut lines, format!("registry-signature: {e}")),
+                    None => {}
                 }
+                let registry_authenticated =
+                    history_verified && matches!(&signature_check, Some(Ok(())));
                 let now = input
                     .now_iso
                     .map(str::to_string)
                     .unwrap_or_else(registry::now_iso_utc);
-                let records = registry_records(registry);
-                let obs = tdx_regs(tdx_ev);
-                match match_any_active_record(&obs, &records, &now) {
-                    Ok(id) => lines.push(format!("PASS registry-match record {id}")),
-                    Err(e) => fail(&mut lines, format!("registry-match: {e}")),
+                let selection = registry_records(registry).and_then(|records| {
+                    let obs = tdx_regs(tdx_ev);
+                    match_any_active_record_with_identity(&obs, &records, &now).cloned()
+                });
+                match selection {
+                    Ok(record) => {
+                        lines.push(format!("PASS registry-match record {}", record.id));
+                        let identity_present = record.machine_identity.is_some()
+                            || record.machine_custody.is_some()
+                            || record.attestation.is_some();
+                        if !registry_authenticated {
+                            if identity_present && input.signing_key_b64url.is_none() {
+                                fail(
+                                    &mut lines,
+                                    "tdx-machine-identity: registry identity expectation is unauthenticated without a pinned signing key (fail-closed)"
+                                        .to_string(),
+                                );
+                            }
+                            lines.push(
+                                "SKIP tdx-machine-identity registry-unauthenticated".to_string(),
+                            );
+                        } else {
+                            match match_tdx_machine_identity(&record, tdx_ev, input.tdx_collateral) {
+                                Ok(TdxIdentityMatch::Pinned {
+                                    platform_instance_id,
+                                }) => lines.push(format!(
+                                    "PASS tdx-machine-identity platform_instance_id allowlisted platform_instance_id={platform_instance_id}"
+                                )),
+                                Ok(TdxIdentityMatch::Unavailable) => lines.push(
+                                    "UNAVAILABLE tdx-machine-identity verified Processor CA PCK collateral has no platform_instance_id (no identity PASS)"
+                                        .to_string(),
+                                ),
+                                Ok(TdxIdentityMatch::Unpinned) => lines.push(
+                                    "UNPINNED tdx-machine-identity legacy registry record (platform_instance_id not checked)"
+                                        .to_string(),
+                                ),
+                                Err(e) => fail(&mut lines, format!("{e}")),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        fail(&mut lines, format!("registry-match: {e}"));
+                        lines.push("SKIP tdx-machine-identity registry-match-failed".to_string());
+                    }
                 }
             }
         }

@@ -63,6 +63,7 @@ fn verify_with_registry(
         vcek_pem: None,
         snp_reference: None,
         registry: Some(registry),
+        tdx_collateral: None,
         registry_history: history,
         min_revision,
         tls_leaf_der: None,

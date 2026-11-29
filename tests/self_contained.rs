@@ -70,6 +70,7 @@ fn v4_verify_passes_self_contained() {
         vcek_pem: None,
         snp_reference: Some(&reference),
         registry: None,
+        tdx_collateral: None,
         registry_history: None,
         min_revision: None,
         tls_leaf_der: None,

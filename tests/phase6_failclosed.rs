@@ -185,6 +185,9 @@ fn fixture_no_match_accepts() {
         tee: "tdx".to_string(),
         status: "active".to_string(),
         valid_until: None,
+        machine_identity: None,
+        machine_custody: None,
+        attestation: None,
         measurements: [("mrtd".to_string(), String::new())].into(),
     };
     assert!(
@@ -198,6 +201,9 @@ fn fixture_no_match_accepts() {
         tee: "tdx".to_string(),
         status: "deprecated".to_string(),
         valid_until: None,
+        machine_identity: None,
+        machine_custody: None,
+        attestation: None,
         measurements: [("mrtd".to_string(), "00".repeat(48))].into(),
     };
     assert!(kv::match_any_active_record(&observed, &[stale], &now).is_err());
@@ -210,6 +216,9 @@ fn fixture_no_match_accepts() {
         tee: "tdx".to_string(),
         status: "active".to_string(),
         valid_until: None,
+        machine_identity: None,
+        machine_custody: None,
+        attestation: None,
         measurements: [("mrtd".to_string(), "00".repeat(48))].into(),
     };
     assert!(
@@ -258,7 +267,7 @@ fn transition_chain_verifies() {
     assert_eq!(t, trans);
     assert_eq!(p, kv::GENESIS_PREVIOUS);
 
-    let (latest, th) = kv::verify_history(&[&doc], None).expect("history verifies");
+    let (latest, _, th) = kv::verify_history(&[&doc], None).expect("history verifies");
     assert_eq!(latest, 1);
     assert_eq!(th, trans);
 }

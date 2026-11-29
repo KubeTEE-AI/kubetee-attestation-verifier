@@ -28,6 +28,7 @@ fn input<'a>(
         vcek_pem: Some(VCEK),
         snp_reference: Some(reference),
         registry: None,
+        tdx_collateral: None,
         registry_history: None,
         min_revision: None,
         tls_leaf_der: Some(leaf),

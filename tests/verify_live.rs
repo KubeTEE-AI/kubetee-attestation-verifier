@@ -134,7 +134,8 @@ fn tampered_registers_fail_registry_match() {
     let registry: serde_json::Value = serde_json::from_str(LIVE_REGISTRY).unwrap();
     kv::verify_registry_signature(&registry, kv::registry::DEFAULT_SIGNING_KEY_B64URL)
         .expect("registry signature verifies");
-    let records = kv::registry_records(&registry);
+    let records =
+        kv::registry_records(&registry).expect("live registry records must be well formed");
     let mut regs = std::collections::BTreeMap::new();
     regs.insert("mrtd".to_string(), "00".repeat(48));
     regs.insert("rtmr0".to_string(), "00".repeat(48));
