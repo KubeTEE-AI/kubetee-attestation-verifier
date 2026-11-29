@@ -243,16 +243,12 @@ fn validate_uri_authority(scheme: &str, remainder: &str) -> bool {
         }
         (host, port)
     };
-    if host.is_empty()
+    !(host.is_empty()
         || port.is_some_and(|port| {
             port.is_empty()
                 || !port.bytes().all(|byte| byte.is_ascii_digit())
                 || port.parse::<u16>().is_err()
-        })
-    {
-        return false;
-    }
-    true
+        }))
 }
 
 fn validate_absolute_uri(value: &str) -> Result<(), RegistryError> {
