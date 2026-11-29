@@ -485,7 +485,7 @@ pub const SNP_CHIP_ID_TYPE: &str = "amd-sev-snp-chip-id";
 pub const SNP_IDENTITY_CAPTURE_SOURCE: &str = "authenticated-snp-attestation-report";
 
 /// Versioned optional SNP machine-identity pin (`kubetee.snp-instance-identities/1`,
-/// documented in `kubetee-subnet/docs/ATTESTATION-SPEC-v1.md` §5). Custody is a
+/// documented in `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` §5). Custody is a
 /// separate provenance object and never supplies the cryptographic CHIP_ID.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

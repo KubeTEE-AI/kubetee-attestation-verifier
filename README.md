@@ -306,6 +306,6 @@ offline against frozen fixtures — no network needed at test time.
 
 * `kubetee-subnet/docs/CLIENT-FACING-ATTESTATION.md` — the client-facing
   contract this verifier implements.
-* `kubetee-subnet/docs/ATTESTATION-SPEC-v1.md` — the `kubetee.attestation.v1`
+* `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` — the `kubetee.attestation.v1`
   binding spec (report_data = `sha256(jcs(statement)) ‖ 32 zeros`).
 * `gm-miner/attestd/src/kubetee_verify` — the deployed gm-miner verifier.
