@@ -8,8 +8,16 @@ license = "Apache-2.0"
 repository = "https://github.com/KubeTEE-AI/kubetee-attestation-verifier"
 publish = false
 
+# Workspace: the RFC 9261 exported-authenticator core lives in `kubetee-ea`
+# (reusable codecs + exporter derivation); this crate wires it behind the
+# `exported_authenticator` module boundary.
+[workspace]
+members = ["kubetee-ea"]
+resolver = "2"
+
 [dependencies]
 base64 = "0.23.1"
+kubetee-ea = { path = "kubetee-ea" }
 clap = { version = "4.6.10", features = ["derive"] }
 ed25519-dalek = "3.0.0"
 hex = "0.4.3"
@@ -30,3 +38,11 @@ spki = "0.8.1"
 thiserror = "2.0.21"
 time = { version = "=0.3.47", features = ["parsing"] }
 x509-cert = { version = "0.3.0", features = ["pem"] }
+
+# Dev-only: the RFC 9261 tokio-rustls loopback harness (synthetic self-signed
+# certs; no production identities).
+[dev-dependencies]
+rcgen = "0.14"
+rustls = "0.23"
+tokio = { version = "1.54.1", features = ["macros", "rt", "net", "io-util"] }
+tokio-rustls = "0.26"

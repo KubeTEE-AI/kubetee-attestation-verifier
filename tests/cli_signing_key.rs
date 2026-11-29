@@ -23,8 +23,11 @@ fn write_reference(label: &str, reference: &Value) -> String {
         "kubetee-cli-signing-key-{label}-{}.json",
         std::process::id()
     ));
-    std::fs::write(&path, serde_json::to_vec(reference).expect("serialize reference"))
-        .expect("write reference");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(reference).expect("serialize reference"),
+    )
+    .expect("write reference");
     path.to_string_lossy().into_owned()
 }
 
@@ -57,7 +60,8 @@ fn write_tampered_signature_reference(label: &str) -> String {
         .to_string();
     let mut flipped: Vec<u8> = sig.into_bytes();
     flipped[8] = if flipped[8] == b'A' { b'B' } else { b'A' };
-    reference["signature"]["sig"] = Value::String(String::from_utf8(flipped).expect("base64url ascii"));
+    reference["signature"]["sig"] =
+        Value::String(String::from_utf8(flipped).expect("base64url ascii"));
     write_reference(label, &reference)
 }
 

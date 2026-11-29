@@ -1,0 +1,21 @@
+[package]
+name = "kubetee-ea"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88.0"
+description = "RFC 9261 Exported Authenticator message codecs + exporter key derivation (KubeTEE connection binding core)"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+hmac = "0.13.0"
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
+rustls = "0.23"
+sha2 = "0.11.0"
+thiserror = "2.0.21"
+# Leaf-certificate SPKI extraction for the verifier-key binding check.
+x509-cert = "0.3.0"
+
+# Dev-only: synthetic self-signed test identities (no production certs).
+[dev-dependencies]
+rcgen = "0.14"

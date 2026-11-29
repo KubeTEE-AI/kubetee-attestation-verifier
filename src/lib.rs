@@ -38,6 +38,7 @@
 pub mod binding;
 pub mod ear;
 pub mod envelope;
+pub mod exported_authenticator;
 pub mod kds;
 pub mod registry;
 pub mod snp;

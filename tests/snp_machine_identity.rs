@@ -33,10 +33,7 @@ fn verify(reference: &Value, signing_key_b64url: &str) -> kv::Verdict {
     verify_with_optional_key(reference, Some(signing_key_b64url))
 }
 
-fn verify_with_optional_key(
-    reference: &Value,
-    signing_key_b64url: Option<&str>,
-) -> kv::Verdict {
+fn verify_with_optional_key(reference: &Value, signing_key_b64url: Option<&str>) -> kv::Verdict {
     let raw: Value = serde_json::from_str(EVIDENCE).expect("evidence JSON");
     let envelope = kv::parse_envelope(EVIDENCE).expect("AMD-signed v2 envelope");
     let leaf = tls_leaf();
@@ -271,12 +268,18 @@ fn deny_unknown_fields_rejects_extra_members_everywhere() {
     let mut top_level = initial_identity(&report_chip_id());
     top_level["extra"] = json!("smuggled");
     let report = assert_identity_rejected(top_level);
-    assert!(report.contains("unknown field"), "wrong diagnostic:\n{report}");
+    assert!(
+        report.contains("unknown field"),
+        "wrong diagnostic:\n{report}"
+    );
 
     let mut entry = active(&report_chip_id());
     entry["extra"] = json!("smuggled");
     let report = assert_identity_rejected(machine_identity(json!([entry]), json!([])));
-    assert!(report.contains("unknown field"), "wrong diagnostic:\n{report}");
+    assert!(
+        report.contains("unknown field"),
+        "wrong diagnostic:\n{report}"
+    );
 
     let mut entry = revoked(&"5a".repeat(64));
     entry["extra"] = json!("smuggled");
@@ -284,12 +287,18 @@ fn deny_unknown_fields_rejects_extra_members_everywhere() {
         json!([active(&report_chip_id())]),
         json!([entry]),
     ));
-    assert!(report.contains("unknown field"), "wrong diagnostic:\n{report}");
+    assert!(
+        report.contains("unknown field"),
+        "wrong diagnostic:\n{report}"
+    );
 
     let mut capture_extra = initial_identity(&report_chip_id());
     capture_extra["capture"]["extra"] = json!("smuggled");
     let report = assert_identity_rejected(capture_extra);
-    assert!(report.contains("unknown field"), "wrong diagnostic:\n{report}");
+    assert!(
+        report.contains("unknown field"),
+        "wrong diagnostic:\n{report}"
+    );
 
     let mut custody = machine_custody();
     custody["extra"] = json!("smuggled");
@@ -316,7 +325,10 @@ fn report_sha256_wrong_prefix_or_uppercase_hex_rejects() {
         let mut identity = initial_identity(&report_chip_id());
         identity["capture"]["report_sha256"] = json!(bad);
         let report = assert_identity_rejected(identity);
-        assert!(report.contains("report_sha256"), "wrong diagnostic:\n{report}");
+        assert!(
+            report.contains("report_sha256"),
+            "wrong diagnostic:\n{report}"
+        );
     }
 }
 
@@ -500,8 +512,7 @@ fn reference_measurement_failure_emits_the_same_skip_identity_line() {
     // path: a `SKIP snp-machine-identity …` line is emitted (never an identity
     // PASS, never a silent omission).
     let (mut reference, _key) = pinned_reference(initial_identity(&report_chip_id()));
-    reference["snp"]["launch_measurement"]["sha384"] =
-        json!(format!("sha384:{}", "ab".repeat(48)));
+    reference["snp"]["launch_measurement"]["sha384"] = json!(format!("sha384:{}", "ab".repeat(48)));
     let (reference, key) = sign_reference(reference);
 
     let verdict = verify(&reference, &key);
