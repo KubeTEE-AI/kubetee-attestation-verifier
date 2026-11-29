@@ -201,43 +201,128 @@ pub struct Record {
     pub valid_until: Option<String>,
     /// Register name -> hex expectation (lowercased, `hex:` prefix stripped).
     pub measurements: std::collections::BTreeMap<String, String>,
+    /// Canonical direct per-record TDX machine identity metadata. Presence and
+    /// nullness are preserved so malformed blocks cannot downgrade to UNPINNED.
+    pub machine_identity: Option<serde_json::Value>,
+    /// Canonical direct custody metadata, inseparable from `machine_identity`.
+    pub machine_custody: Option<serde_json::Value>,
+    /// Legacy nested attestation container, retained only to reject obsolete
+    /// identity placement rather than silently treating it as absent.
+    pub attestation: Option<serde_json::Value>,
 }
 
-/// Parse `records[]` from the registry.
-pub fn registry_records(doc: &serde_json::Value) -> Vec<Record> {
-    let empty = Vec::new();
+fn parse_rfc3339(value: &str) -> Option<time::OffsetDateTime> {
+    let bytes = value.as_bytes();
+    let numeric_offset = bytes.len() >= 6
+        && matches!(bytes[bytes.len() - 6], b'+' | b'-')
+        && bytes[bytes.len() - 3] == b':';
+    if bytes.len() < 20
+        || bytes.get(10) != Some(&b'T')
+        || (!value.ends_with('Z') && !numeric_offset)
+    {
+        return None;
+    }
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+}
+
+/// Parse every `records[]` entry before measurement selection. A malformed
+/// record is an error rather than an item to silently discard: dropping an
+/// identity-bearing record could otherwise select a same-measurement legacy
+/// record and downgrade the result to UNPINNED.
+pub fn registry_records(doc: &serde_json::Value) -> Result<Vec<Record>, RegistryError> {
     let arr = doc
         .get("records")
         .and_then(|r| r.as_array())
-        .unwrap_or(&empty);
+        .ok_or_else(|| {
+            RegistryError::Rejected("registry-records: records must be an array".to_string())
+        })?;
     arr.iter()
-        .filter_map(|r| {
-            let obj = r.as_object()?;
-            let id = obj.get("id")?.as_str()?.to_string();
+        .enumerate()
+        .map(|(index, r)| {
+            let obj = r.as_object().ok_or_else(|| {
+                RegistryError::Rejected(format!(
+                    "registry-records: records[{index}] must be an object"
+                ))
+            })?;
+            let id = obj
+                .get("id")
+                .and_then(|value| value.as_str())
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    RegistryError::Rejected(format!(
+                        "registry-records: records[{index}].id must be a nonempty string"
+                    ))
+                })?
+                .to_string();
             let tee = obj
                 .get("tee")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
+                .and_then(|value| value.as_str())
+                .filter(|tee| *tee == "tdx")
+                .ok_or_else(|| {
+                    RegistryError::Rejected(format!(
+                        "registry-records: records[{index}].tee must be exactly 'tdx'"
+                    ))
+                })?
                 .to_string();
             let status = obj
                 .get("status")
-                .and_then(|x| x.as_str())
-                .unwrap_or("active")
+                .and_then(|value| value.as_str())
+                .filter(|status| {
+                    matches!(*status, "active" | "deprecated" | "revoked" | "retired")
+                })
+                .ok_or_else(|| {
+                    RegistryError::Rejected(format!(
+                        "registry-records: records[{index}].status must be one of active, deprecated, revoked, retired"
+                    ))
+                })?
                 .to_string();
-            let valid_until = obj
-                .get("valid_until")
-                .and_then(|x| x.as_str())
-                .map(str::to_string);
-            let mut measurements = std::collections::BTreeMap::new();
-            if let Some(m) = obj.get("measurements").and_then(|m| m.as_object()) {
-                for (k, v) in m {
-                    if let Some(hexstr) = v.as_str() {
-                        measurements
-                            .insert(k.clone(), hexstr.trim_start_matches("hex:").to_lowercase());
-                    }
+            let valid_until = match obj.get("valid_until") {
+                None => None,
+                Some(value) => {
+                    let value = value
+                        .as_str()
+                        .filter(|value| !value.is_empty() && parse_rfc3339(value).is_some())
+                        .ok_or_else(|| {
+                            RegistryError::Rejected(format!(
+                                "registry-records: records[{index}].valid_until must be absent or a nonempty RFC3339 string"
+                            ))
+                        })?;
+                    Some(value.to_string())
                 }
+            };
+            let measurement_values = obj
+                .get("measurements")
+                .and_then(|value| value.as_object())
+                .filter(|measurements| !measurements.is_empty())
+                .ok_or_else(|| {
+                    RegistryError::Rejected(format!(
+                        "registry-records: records[{index}].measurements must be a nonempty object"
+                    ))
+                })?;
+            let mut measurements = std::collections::BTreeMap::new();
+            for (name, value) in measurement_values {
+                let expectation = value
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        RegistryError::Rejected(format!(
+                            "registry-records: records[{index}].measurements.{name} must be a nonempty string"
+                        ))
+                    })?;
+                let normalized = expectation.strip_prefix("hex:").unwrap_or(expectation);
+                if !name.starts_with('_')
+                    && (expectation.trim().is_empty() || normalized.trim().is_empty())
+                {
+                    return Err(RegistryError::Rejected(format!(
+                        "registry-records: records[{index}].measurements.{name} must have a non-whitespace value after one optional 'hex:' prefix"
+                    )));
+                }
+                measurements.insert(name.clone(), normalized.to_lowercase());
             }
-            Some(Record {
+            Ok(Record {
+                machine_identity: obj.get("machine_identity").cloned(),
+                machine_custody: obj.get("machine_custody").cloned(),
+                attestation: obj.get("attestation").cloned(),
                 id,
                 tee,
                 status,
@@ -248,33 +333,49 @@ pub fn registry_records(doc: &serde_json::Value) -> Vec<Record> {
         .collect()
 }
 
-fn is_active(rec: &Record, now_iso: &str) -> bool {
+fn is_active(rec: &Record, now: time::OffsetDateTime) -> Result<bool, RegistryError> {
+    let valid_until = match &rec.valid_until {
+        Some(until) => Some(parse_rfc3339(until).ok_or_else(|| {
+            RegistryError::Rejected(format!(
+                "record {}: valid_until must be an RFC3339 timestamp",
+                rec.id
+            ))
+        })?),
+        None => None,
+    };
     let status = rec.status.to_lowercase();
     if matches!(status.as_str(), "deprecated" | "revoked" | "retired") {
-        return false;
+        return Ok(false);
     }
-    match &rec.valid_until {
-        Some(until) => until.as_str() > now_iso,
+    Ok(match valid_until {
+        Some(until) => until > now,
         None => true,
-    }
+    })
 }
 
-/// Match live TDX registers against ANY active record. Returns the matching
-/// record id. `regs` maps `mrtd|rtmr0..3|mrconfigid` -> hex. A record matches
+/// Match live TDX registers against ANY active record and return that exact
+/// record, including its identity metadata. `regs` maps
+/// `mrtd|rtmr0..3|mrconfigid` -> hex. A record matches
 /// when every field it declares is present and equal. Records outside their
 /// `valid_until` window are deprecated and skipped (90-day lifecycle).
 ///
 /// Fail-closed (CVE-2026-92702 / CVE-2026-100833 class): an empty or `_`-prefixed
 /// expectation is an ERROR (not a silent skip), so a record can never "match"
 /// on zero compared fields. Zero matching records → `Rejected`, never accept.
-pub fn match_any_active_record(
+pub fn match_any_active_record_with_identity<'a>(
     regs: &std::collections::BTreeMap<String, String>,
-    records: &[Record],
+    records: &'a [Record],
     now_iso: &str,
-) -> Result<String, RegistryError> {
+) -> Result<&'a Record, RegistryError> {
+    let now = parse_rfc3339(now_iso).ok_or_else(|| {
+        RegistryError::Rejected(
+            "registry-invalid-now: now must be an RFC3339 timestamp".to_string(),
+        )
+    })?;
     let mut active_checked = 0;
+    let mut matches = Vec::new();
     for rec in records {
-        if !is_active(rec, now_iso) {
+        if !is_active(rec, now)? {
             continue;
         }
         active_checked += 1;
@@ -310,8 +411,21 @@ pub fn match_any_active_record(
             }
         }
         if compared > 0 && mismatches.is_empty() {
-            return Ok(rec.id.clone());
+            matches.push(rec);
         }
+    }
+    if let Some(first) = matches.first() {
+        if matches.iter().skip(1).any(|record| {
+            record.machine_identity != first.machine_identity
+                || record.machine_custody != first.machine_custody
+                || record.attestation != first.attestation
+        }) {
+            return Err(RegistryError::Rejected(format!(
+                "registry-ambiguous-match: {} active measurement-matching records carry different identity/custody metadata",
+                matches.len()
+            )));
+        }
+        return Ok(first);
     }
     if active_checked == 0 {
         return Err(RegistryError::Rejected(
@@ -321,6 +435,17 @@ pub fn match_any_active_record(
     Err(RegistryError::Rejected(format!(
         "registry-no-match: live registers match no active record ({active_checked} active checked)"
     )))
+}
+
+/// Compatibility wrapper returning only the selected record id. New identity
+/// consumers should use `match_any_active_record_with_identity` so the exact
+/// signature-covered identity metadata travels with the measurement match.
+pub fn match_any_active_record(
+    regs: &std::collections::BTreeMap<String, String>,
+    records: &[Record],
+    now_iso: &str,
+) -> Result<String, RegistryError> {
+    match_any_active_record_with_identity(regs, records, now_iso).map(|record| record.id.clone())
 }
 
 /// Extract the TDX registers from a relayed backend evidence node
@@ -752,11 +877,14 @@ pub fn verify_chain_links(
 ///      to a revoked-record's verifier" hole.
 ///   3. The latest revision's chain terminates the verified run.
 ///
-/// Returns the verified latest `(version, transition_hash)`.
+/// Returns the verified latest `(version, content_hash, transition_hash)`.
+/// The content and transition digests identify the exact latest document;
+/// callers selecting records from a separate `registry` input MUST bind that
+/// input to all three values rather than comparing only its version.
 pub fn verify_history(
     docs: &[&serde_json::Value],
     min_revision: Option<u64>,
-) -> Result<(u64, String), RegistryError> {
+) -> Result<(u64, String, String), RegistryError> {
     if docs.is_empty() {
         return Err(RegistryError::Rejected(
             "history-empty: no registry revisions served (fail-closed)".to_string(),
@@ -785,16 +913,17 @@ pub fn verify_history(
 
     // Genesis check + sequential link check.
     let (first_version, first_doc) = keyed.first().expect("non-empty");
-    let (_, first_transition, first_prev) = verify_chain_links(first_doc)?;
+    let (first_content, first_transition, first_prev) = verify_chain_links(first_doc)?;
     if *first_version == 1 && first_prev != GENESIS_PREVIOUS {
         return Err(RegistryError::Rejected(
             "chain.genesis: revision 1 must chain from 64 zeros".to_string(),
         ));
     }
+    let mut prev_content = first_content;
     let mut prev_transition = first_transition;
     let mut prev_version = *first_version;
     for (v, d) in keyed.iter().skip(1) {
-        let (_, transition, prev) = verify_chain_links(d)?;
+        let (content, transition, prev) = verify_chain_links(d)?;
         if *v == prev_version {
             return Err(RegistryError::Rejected(format!(
                 "duplicate revision {v} in served history"
@@ -805,10 +934,11 @@ pub fn verify_history(
                 "anti-rollback: revision {v} chains from {prev}, but revision {prev_version} transitioned to {prev_transition} (history spliced)"
             )));
         }
+        prev_content = content;
         prev_transition = transition;
         prev_version = *v;
     }
-    Ok((prev_version, prev_transition))
+    Ok((prev_version, prev_content, prev_transition))
 }
 
 /// Build the observed-registry `now` in the same `YYYY-MM-DDTHH:MM:SSZ` form

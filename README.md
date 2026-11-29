@@ -170,11 +170,80 @@ optional machine-identity expectation:
   `--no-reference-signature` leaves it unchecked) and reports
   `UNPINNED legacy reference (chip_id not checked)`.
 
-Status — **not production-live**: this is a local, tested implementation with
-test-only fixtures and keys. There is **no signed `CHIP_ID` publication,
-deployment, or live pin read-back** yet, and vendor machine custody remains a
-TCB caveat. TDX PIID is deliberately **not** implemented (blocked on verified
-PCK collateral and an absent-identity policy).
+Status — **not production-live for TDX PIID**: the policy and matcher are a
+local, tested library implementation with synthetic identity material and keys.
+There is no new TDX identity publication, live PCK verifier integration,
+deployment, or live pin read-back in this change. Vendor machine custody remains
+a TCB caveat.
+
+## Machine identity (Intel TDX PIID) pinning
+
+A TDX registry record may carry `machine_identity` and separate
+`machine_custody` as **direct record fields** (not nested under `attestation`):
+
+```json
+"machine_identity": {
+  "schema": "kubetee.tdx-instance-identities/1",
+  "policy": "required",
+  "active": [{"type": "intel-tdx-platform-instance-id",
+              "platform_instance_id": "<32 lowercase hex>"}],
+  "revoked": [{"type": "intel-tdx-platform-instance-id",
+               "platform_instance_id": "…", "revoked_at": "…", "reason": "…"}],
+  "capture": {
+    "captured_at": "…",
+    "source": "verified-intel-pck-collateral",
+    "pck_ca": "platform-ca",
+    "quote_sha256": "sha256:<64 lowercase hex>",
+    "verifier": "intel-dcap"
+  }
+},
+"machine_custody": {"custodian": "…", "inventory_ref": "https://…"}
+```
+
+The identity is Intel's raw 16-byte `platform_instance` value from the SGX
+extensions (OID `1.2.840.113741.1.13.1`), encoded as exactly 32 lowercase hex
+characters without GUID reformatting. This matches CoCo Trustee's Intel DCAP
+PCK parser and its optional `platform_instance_id` claim. Platform CA collateral
+must have a PIID; Processor CA collateral must not have one.
+
+* `required` always needs an active, unrevoked matching PIID. A verified
+  Processor CA without a PIID still fails this policy.
+* `optional` permits only genuine no-PIID Processor CA collateral with
+  `active: []` and reports `UNAVAILABLE`, never `PASS tdx-machine-identity`.
+  Optional Platform CA metadata still requires nonempty `active`. Missing
+  collateral does NOT unlock absence: the Processor CA premise must be verified.
+* A present PIID requires a nonempty `active` allowlist and a match. Revocation
+  wins over active membership. Every active/revoked entry, all revocation
+  metadata, capture fields and both custody strings are strictly validated;
+  timestamps must be RFC3339 and `inventory_ref` an absolute URI. Unknown fields
+  are rejected rather than ignored.
+* Capture `pck_ca`, `quote_sha256`, and `verifier` must exactly match the typed
+  collateral. The selected TDX node's raw base64 `quote` is decoded and its
+  SHA-256 must independently equal collateral `quote_sha256`; missing/malformed
+  raw quote bytes or a different raw quote fails. Parsed register claims cannot
+  substitute for the raw quote. Valid verifier values are `intel-dcap` and
+  `intel-trust-authority`.
+* `VerifiedTdxCollateral::from_verified_intel_pck` is a typed boundary for
+  metadata returned by an **already-successful external Intel TDX/PCK
+  verification path**. Its constructor validates representation only; it does
+  not verify a certificate chain or quote. Relay JSON, host labels and a
+  `verified: true` flag cannot be used as this input.
+* `verify()` evaluates identity only after registry transition history, Ed25519
+  signature and active measurement selection all verify. Every matching active
+  record is considered: differing identity/custody metadata is an ambiguous
+  rejection independent of order, while exact duplicates are accepted.
+  Signature/measurement failures skip identity; an identity-bearing record
+  without a pinned key fails closed. The current CLI supplies no Intel
+  collateral, so any TDX identity policy fails closed there rather than
+  fabricating a verification result.
+* A selected legacy record with neither direct identity nor direct custody is
+  explicitly `UNPINNED`; it is not an identity PASS.
+
+`match_any_active_record` retains its id-only result for compatibility.
+`match_any_active_record_with_identity` returns the selected `Record`, including
+its direct signature-covered metadata. Direct callers of
+`match_tdx_machine_identity` must perform those registry authentication and
+measurement steps first; that matcher does not authenticate them itself.
 
 ## Provenance
 

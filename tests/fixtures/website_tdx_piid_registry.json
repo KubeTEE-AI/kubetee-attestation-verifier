@@ -1,0 +1,186 @@
+{
+  "schema": "kubetee.tee-measurements-registry/1",
+  "version": 1,
+  "key_id": "kubetee-measurements-2026-11-25",
+  "key_url": "https://kubetee.ai/.well-known/tee-measurements-signing-key-2026.json",
+  "issued_at": "2026-11-29T00:00:00Z",
+  "policy": {
+    "match": "any-active-record",
+    "match_note": "Observed TEE evidence is legitimate iff its registers match ANY record with status=active and now < valid_until (when set), for the same `tee`. No per-model / per-image pin on the verifier.",
+    "retention": {
+      "generations_per_chain": 2,
+      "chain": "model + role + tee (a chain rolls versions together)",
+      "generation": "one immutable image_ref (content-addressed)",
+      "note": "current + previous generation per chain stay ACTIVE so BOTH verify during AND after a rollout (the old generation keeps matching until the rollout completes, and is the rollback window). A record leaves the allowlist only when a 3rd newer generation lands in its chain (rebuild with --prune), or it is hard-expired / deprecated / revoked. Measurements change only at a rollout: there is no time-based re-capture."
+    },
+    "hard_expiry": "valid_until is OPTIONAL and manual-only (e.g. throwaway canaries); absent = no expiry. A record past valid_until, or with status in {deprecated, revoked, retired}, never matches."
+  },
+  "records": [
+    {
+      "id": "website-conformance-required",
+      "model": "synthetic-tdx-backend",
+      "tee": "tdx",
+      "role": "backend",
+      "runtime_class": "kata-qemu-tdx",
+      "image_ref": "ghcr.io/kubetee-ai/synthetic:test@sha256:abababababababababababababababababababababababababababababababab",
+      "measurements": {
+        "mrtd": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "rtmr0": "hex:111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+        "rtmr1": "hex:222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+        "rtmr2": "hex:333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+        "rtmr3": "hex:444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444",
+        "mrconfigid": "hex:555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555",
+        "_capture_note": "synthetic builder metadata, not a hardware expectation"
+      },
+      "initdata": {
+        "sha384": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "captured_at": "2026-11-29T00:00:00Z",
+      "status": "active",
+      "machine_identity": {
+        "schema": "kubetee.tdx-instance-identities/1",
+        "policy": "required",
+        "active": [
+          {
+            "type": "intel-tdx-platform-instance-id",
+            "platform_instance_id": "53594e5448455449432d504949442121"
+          }
+        ],
+        "revoked": [],
+        "capture": {
+          "captured_at": "2026-11-29T00:00:00Z",
+          "source": "verified-intel-pck-collateral",
+          "pck_ca": "platform-ca",
+          "quote_sha256": "sha256:f177d962f3f586f7bdd41c0c489f187ef4247a285573f89d41777b8ca23c1dfe",
+          "verifier": "intel-dcap"
+        }
+      },
+      "machine_custody": {
+        "custodian": "synthetic-kubetee-hardware-inventory",
+        "inventory_ref": "https://inventory.example.invalid/tdx/instances"
+      },
+      "valid_until": "2030-01-01T02:00:00+02:00"
+    },
+    {
+      "id": "website-conformance-optional",
+      "model": "synthetic-tdx-backend",
+      "tee": "tdx",
+      "role": "backend",
+      "runtime_class": "kata-qemu-tdx",
+      "image_ref": "ghcr.io/kubetee-ai/synthetic:test@sha256:abababababababababababababababababababababababababababababababab",
+      "measurements": {
+        "mrtd": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "rtmr0": "hex:111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+        "rtmr1": "hex:222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+        "rtmr2": "hex:333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+        "rtmr3": "hex:444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444",
+        "mrconfigid": "hex:555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "initdata": {
+        "sha384": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "captured_at": "2026-11-29T00:00:00Z",
+      "status": "active",
+      "machine_identity": {
+        "schema": "kubetee.tdx-instance-identities/1",
+        "policy": "optional",
+        "active": [],
+        "revoked": [],
+        "capture": {
+          "captured_at": "2026-11-29T00:00:00Z",
+          "source": "verified-intel-pck-collateral",
+          "pck_ca": "processor-ca",
+          "quote_sha256": "sha256:f177d962f3f586f7bdd41c0c489f187ef4247a285573f89d41777b8ca23c1dfe",
+          "verifier": "intel-dcap"
+        }
+      },
+      "machine_custody": {
+        "custodian": "synthetic-kubetee-hardware-inventory",
+        "inventory_ref": "https://inventory.example.invalid/tdx/instances"
+      }
+    },
+    {
+      "id": "website-conformance-revoked",
+      "model": "synthetic-tdx-backend",
+      "tee": "tdx",
+      "role": "backend",
+      "runtime_class": "kata-qemu-tdx",
+      "image_ref": "ghcr.io/kubetee-ai/synthetic:test@sha256:abababababababababababababababababababababababababababababababab",
+      "measurements": {
+        "mrtd": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "rtmr0": "hex:111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+        "rtmr1": "hex:222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+        "rtmr2": "hex:333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+        "rtmr3": "hex:444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444",
+        "mrconfigid": "hex:555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "initdata": {
+        "sha384": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "captured_at": "2026-11-29T00:00:00Z",
+      "status": "active",
+      "machine_identity": {
+        "schema": "kubetee.tdx-instance-identities/1",
+        "policy": "required",
+        "active": [
+          {
+            "type": "intel-tdx-platform-instance-id",
+            "platform_instance_id": "5245564f4b45442d5444582d50494944"
+          }
+        ],
+        "revoked": [
+          {
+            "type": "intel-tdx-platform-instance-id",
+            "platform_instance_id": "53594e5448455449432d504949442121",
+            "revoked_at": "2026-11-29T00:00:00Z",
+            "reason": "synthetic test revocation"
+          }
+        ],
+        "capture": {
+          "captured_at": "2026-11-29T00:00:00Z",
+          "source": "verified-intel-pck-collateral",
+          "pck_ca": "platform-ca",
+          "quote_sha256": "sha256:f177d962f3f586f7bdd41c0c489f187ef4247a285573f89d41777b8ca23c1dfe",
+          "verifier": "intel-dcap"
+        }
+      },
+      "machine_custody": {
+        "custodian": "synthetic-kubetee-hardware-inventory",
+        "inventory_ref": "https://inventory.example.invalid/tdx/instances"
+      }
+    },
+    {
+      "id": "website-conformance-legacy",
+      "model": "synthetic-tdx-backend",
+      "tee": "tdx",
+      "role": "backend",
+      "runtime_class": "kata-qemu-tdx",
+      "image_ref": "ghcr.io/kubetee-ai/synthetic:test@sha256:abababababababababababababababababababababababababababababababab",
+      "measurements": {
+        "mrtd": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "rtmr0": "hex:111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+        "rtmr1": "hex:222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
+        "rtmr2": "hex:333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+        "rtmr3": "hex:444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444",
+        "mrconfigid": "hex:555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555"
+      },
+      "initdata": {
+        "sha384": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "captured_at": "2026-11-29T00:00:00Z",
+      "status": "active"
+    }
+  ],
+  "chain": {
+    "algorithm": "sha256",
+    "content_hash": "7c3c894b9ab0e1af25f48709955f1d525e9aa65b76889f5da0d1c3067199e50b",
+    "previous_transition_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "transition_hash": "13919b4c89eea278bc65e06f7fd2d2e7b26f44ff2b19646fda8fe3f6c2a5cf57"
+  },
+  "signature": {
+    "alg": "ed25519",
+    "key_id": "kubetee-measurements-2026-11-25",
+    "canonicalization": "RFC8785-without-signature-member",
+    "sig": "PhbmpwyQemJsY8BchtGb2gBZZbAvU2oE6RwQWZpXV4tdBCaln10nCcSI3rjeUprux5u2vttlabbrSefUGSr-BA"
+  }
+}
