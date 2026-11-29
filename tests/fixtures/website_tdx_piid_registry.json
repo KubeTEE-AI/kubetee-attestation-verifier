@@ -6,7 +6,7 @@
   "issued_at": "2026-11-29T00:00:00Z",
   "policy": {
     "match": "any-active-record",
-    "match_note": "Observed TEE evidence is legitimate iff its registers match ANY record with status=active and now < valid_until (when set), for the same `tee`. No per-model / per-image pin on the verifier.",
+    "match_note": "Observed TEE evidence is legitimate iff its registers match ANY record with status=active and now < valid_until (when set), for the same `tee`. Every active TDX record also requires strict machine_identity + machine_custody with policy=required, a nonempty active PIID list, and Platform CA collateral; active legacy/no-identity and optional Processor CA UNAVAILABLE records are not eligible. Later caller-nonce quotes use the stable machine PIID and are checked against current collateral; capture.quote_sha256 is capture provenance, not an equality constraint on later caller-nonce quotes. No per-model / per-image pin on the verifier.",
     "retention": {
       "generations_per_chain": 2,
       "chain": "model + role + tee (a chain rolls versions together)",
@@ -80,7 +80,7 @@
         "sha384": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
       },
       "captured_at": "2026-11-29T00:00:00Z",
-      "status": "active",
+      "status": "retired",
       "machine_identity": {
         "schema": "kubetee.tdx-instance-identities/1",
         "policy": "optional",
@@ -168,19 +168,19 @@
         "sha384": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
       },
       "captured_at": "2026-11-29T00:00:00Z",
-      "status": "active"
+      "status": "retired"
     }
   ],
   "chain": {
     "algorithm": "sha256",
-    "content_hash": "7c3c894b9ab0e1af25f48709955f1d525e9aa65b76889f5da0d1c3067199e50b",
+    "content_hash": "24c10be65f49872331b86857d9d1914f023490d3d781d3f9cd958e94c7a401c3",
     "previous_transition_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-    "transition_hash": "13919b4c89eea278bc65e06f7fd2d2e7b26f44ff2b19646fda8fe3f6c2a5cf57"
+    "transition_hash": "71ec65860aa1842854952220c86bf739c31ece28dca6da69e64e1ea6fd2104f2"
   },
   "signature": {
     "alg": "ed25519",
     "key_id": "kubetee-measurements-2026-11-25",
     "canonicalization": "RFC8785-without-signature-member",
-    "sig": "PhbmpwyQemJsY8BchtGb2gBZZbAvU2oE6RwQWZpXV4tdBCaln10nCcSI3rjeUprux5u2vttlabbrSefUGSr-BA"
+    "sig": "ODvbchTLwCrIMN_-jzw2k_8HwNaWaY5O5EBtfYtnG-CIwUxC-OMJ8PtYb9YWcf9YRqTpM6JVcNBhAwrUVqwACg"
   }
 }

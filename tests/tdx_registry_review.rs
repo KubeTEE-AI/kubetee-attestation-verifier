@@ -187,7 +187,7 @@ fn empty_after_prefix_and_blank_measurements_are_rejected_before_lifecycle_filte
 }
 
 #[test]
-fn legacy_and_required_duplicates_are_ambiguous_in_both_orders() {
+fn legacy_records_are_rejected_before_duplicate_selection_in_both_orders() {
     for records in [
         vec![
             record("legacy-first", MEASUREMENT, None),
@@ -198,8 +198,11 @@ fn legacy_and_required_duplicates_are_ambiguous_in_both_orders() {
             record("legacy-second", MEASUREMENT, None),
         ],
     ] {
-        let error = select(records).expect_err("legacy absence must not bypass required policy");
-        assert!(error.contains("ambiguous"), "{error}");
+        let error = select(records).expect_err("legacy active records are never eligible");
+        assert!(
+            error.contains("machine_identity and machine_custody are required"),
+            "{error}"
+        );
     }
 }
 

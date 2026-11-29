@@ -379,6 +379,7 @@ pub fn match_any_active_record_with_identity<'a>(
             continue;
         }
         active_checked += 1;
+        crate::tdx_identity::validate_required_tdx_record_metadata(rec)?;
         let mut compared = 0;
         let mut mismatches = Vec::new();
         for (name, expected) in &rec.measurements {
@@ -484,9 +485,10 @@ pub const SNP_MACHINE_IDENTITY_SCHEMA: &str = "kubetee.snp-instance-identities/1
 pub const SNP_CHIP_ID_TYPE: &str = "amd-sev-snp-chip-id";
 pub const SNP_IDENTITY_CAPTURE_SOURCE: &str = "authenticated-snp-attestation-report";
 
-/// Versioned optional SNP machine-identity pin (`kubetee.snp-instance-identities/1`,
-/// documented in `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` §5). Custody is a
-/// separate provenance object and never supplies the cryptographic CHIP_ID.
+/// Versioned SNP machine-identity pin (`kubetee.snp-instance-identities/1`,
+/// documented in `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` §5). Full v2
+/// verification requires this signed identity and custody; low-level UNPINNED
+/// is diagnostic only and produces a production FAIL. Custody is separate.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnpMachineIdentity {
@@ -685,9 +687,9 @@ fn validate_identity_metadata(
     Ok(())
 }
 
-/// Match an authenticated report against the optional machine-identity pin.
-/// The two legacy-absent fields are explicitly unpinned; present identity and
-/// custody are coupled and fully validated before any CHIP_ID comparison.
+/// Match an authenticated report against the machine-identity pin. The low-level
+/// UNPINNED result is retained only so `verify()` can reject it explicitly;
+/// present identity and custody are coupled and validated before CHIP_ID comparison.
 ///
 /// Callers must authenticate BOTH inputs before invoking this: the report via
 /// the AMD chain + report signature, and the reference document via its
@@ -751,9 +753,9 @@ pub fn match_snp_reference_with_identity(
     match_snp_machine_identity(report, reference)
 }
 
-/// Match a live SNP report against its measurements and optional identity.
-/// Callers must authenticate the AMD report before invoking this composite
-/// check; absence of `attestation.machine_identity` is explicitly unpinned.
+/// Match a live SNP report against its measurements and identity. Low-level
+/// absence returns UNPINNED for diagnostic use; production `verify()` converts
+/// that outcome to FAIL rather than an identity-neutral pass.
 pub fn match_snp_reference(
     report: &SnpReport,
     reference: &serde_json::Value,

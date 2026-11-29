@@ -430,7 +430,7 @@ fn multi_node_allowlist_accepts_the_matching_active_entry() {
 }
 
 #[test]
-fn legacy_reference_without_machine_identity_is_explicitly_unpinned() {
+fn legacy_reference_without_machine_identity_fails_production_verification() {
     let reference: Value = serde_json::from_str(REFERENCE).expect("legacy reference");
     assert!(
         reference.pointer("/attestation/machine_identity").is_none(),
@@ -440,8 +440,11 @@ fn legacy_reference_without_machine_identity_is_explicitly_unpinned() {
     let verdict = verify(&reference, kv::registry::DEFAULT_SIGNING_KEY_B64URL);
     let report = verdict.report();
     assert!(
-        verdict.pass && report.contains("UNPINNED legacy reference"),
-        "legacy behavior must pass but disclose that CHIP_ID was not pinned:\n{report}"
+        !verdict.pass
+            && report.contains("FAIL snp-machine-identity")
+            && report.contains("legacy UNPINNED is disabled")
+            && !report.contains("PASS snp-machine-identity UNPINNED"),
+        "a signed legacy reference has no acceptable identity-neutral fallback:\n{report}"
     );
 }
 
@@ -596,18 +599,18 @@ fn null_identity_shape_without_pinned_key_reports_malformed_reason() {
 }
 
 #[test]
-fn legacy_reference_stays_unpinned_without_any_signing_key() {
-    // Legacy behavior is preserved ONLY when the identity policy is absent:
-    // a reference with no machine_identity block keeps verifying unpinned even
-    // when the caller supplies no signing key.
+fn legacy_reference_without_signing_key_still_fails_the_identity_mandate() {
     let reference: Value = serde_json::from_str(REFERENCE).expect("legacy reference");
     assert!(reference.pointer("/attestation/machine_identity").is_none());
 
     let verdict = verify_with_optional_key(&reference, None);
     let report = verdict.report();
     assert!(
-        verdict.pass && report.contains("UNPINNED legacy reference"),
-        "policy-absent legacy behavior must survive the unauthenticated path:\n{report}"
+        !verdict.pass
+            && report.contains("FAIL snp-machine-identity")
+            && report.contains("legacy UNPINNED is disabled")
+            && !report.contains("PASS snp-machine-identity UNPINNED"),
+        "omitting the key cannot restore the retired identity-neutral fallback:\n{report}"
     );
 }
 

@@ -3,9 +3,9 @@
 //! Reference signature verification against a pinned key is what makes the
 //! `attestation.machine_identity` block tamper-evident. Omitting
 //! `--signing-key` FAILS CLOSED: the CLI verifies against the built-in pinned
-//! `DEFAULT_SIGNING_KEY_B64URL`. Only the explicit `--no-reference-signature`
-//! opt-out runs unpinned (legacy debugging), and identity-carrying references
-//! still fail closed there. The two flags conflict.
+//! `DEFAULT_SIGNING_KEY_B64URL`. The explicit `--no-reference-signature`
+//! diagnostic cannot restore legacy UNPINNED success: a full PASS still needs
+//! a signed identity mandate. The two flags conflict.
 use kubetee_attestation_verifier as kv;
 use serde_json::Value;
 use std::process::Command;
@@ -38,8 +38,8 @@ fn reference_fixture() -> Value {
 
 /// The fixture reference with its `signature` member stripped — the legacy
 /// document form. With no explicit flags it must FAIL CLOSED (verified against
-/// the built-in pinned key, no signature to check); only
-/// `--no-reference-signature` may accept it unpinned.
+/// the built-in pinned key, no signature to check). The explicit opt-out also
+/// fails because legacy identity-neutral acceptance is retired.
 fn write_unsigned_legacy_reference(label: &str) -> String {
     let mut reference = reference_fixture();
     reference
@@ -146,7 +146,7 @@ fn omitted_signing_key_fails_closed_against_the_built_in_pinned_key() {
 }
 
 #[test]
-fn signed_reference_verifies_under_the_built_in_default_key() {
+fn signed_legacy_reference_authenticates_but_fails_the_identity_mandate() {
     let reference_path = write_reference("signed", &reference_fixture());
     let output = verifier_command(&reference_path)
         .output()
@@ -154,9 +154,11 @@ fn signed_reference_verifies_under_the_built_in_default_key() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        output.status.success() && stdout.contains("PASS reference-signature ed25519"),
-        "the built-in default key is the pinned production key: the signed fixture \
-         must verify under it\nstdout: {stdout}\nstderr: {stderr}"
+        output.status.code() == Some(1)
+            && stdout.contains("PASS reference-signature ed25519")
+            && stdout.contains("FAIL snp-machine-identity")
+            && stdout.contains("legacy UNPINNED is disabled"),
+        "the built-in key authenticates the legacy reference, but its missing signed identity mandate must still fail:\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
@@ -181,7 +183,7 @@ fn tampered_signed_reference_fails_closed_by_default() {
 }
 
 #[test]
-fn explicit_no_reference_signature_is_the_only_unpinned_mode() {
+fn explicit_no_reference_signature_does_not_restore_legacy_identity_acceptance() {
     let reference_path = write_unsigned_legacy_reference("opt-out");
     let output = verifier_command(&reference_path)
         .args(["--no-reference-signature"])
@@ -190,9 +192,11 @@ fn explicit_no_reference_signature_is_the_only_unpinned_mode() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        output.status.success() && stdout.contains("UNPINNED legacy reference"),
-        "--no-reference-signature preserves the legacy unpinned behavior for \
-         identity-less references\nstdout: {stdout}\nstderr: {stderr}"
+        output.status.code() == Some(1)
+            && stdout.contains("FAIL snp-machine-identity")
+            && stdout.contains("legacy UNPINNED is disabled")
+            && !stdout.contains("PASS snp-machine-identity UNPINNED"),
+        "the existing signature opt-out cannot opt back into old identity-neutral success:\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
         !stdout.contains("reference-signature"),

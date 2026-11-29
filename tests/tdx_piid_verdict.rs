@@ -163,11 +163,17 @@ fn verify_tdx_with_optional_key_and_quote(
     signing_key_b64url: Option<&str>,
     raw_quote: Option<&[u8]>,
 ) -> kv::Verdict {
-    verify_tdx_with_history_and_options(registry, collateral, signing_key_b64url, raw_quote, None)
+    verify_tdx_with_history_and_options(
+        Some(registry),
+        collateral,
+        signing_key_b64url,
+        raw_quote,
+        None,
+    )
 }
 
 fn verify_tdx_with_history_and_options(
-    registry: &Value,
+    registry: Option<&Value>,
     collateral: Option<&kv::VerifiedTdxCollateral>,
     signing_key_b64url: Option<&str>,
     raw_quote: Option<&[u8]>,
@@ -189,8 +195,26 @@ fn verify_tdx_with_history_and_options(
             json!(base64::engine::general_purpose::STANDARD.encode(quote));
     }
     let envelope = kv::parse_envelope(&raw.to_string()).expect("synthetic relay envelope");
-    let reference =
-        sign_with_synthetic_key(serde_json::from_str(REFERENCE).expect("SNP reference JSON"));
+    let mut reference: Value = serde_json::from_str(REFERENCE).expect("SNP reference JSON");
+    reference["attestation"]["machine_identity"] = json!({
+        "schema": "kubetee.snp-instance-identities/1",
+        "policy": "required",
+        "active": [{
+            "type": "amd-sev-snp-chip-id",
+            "chip_id": hex::encode(envelope.snp.chip_id),
+        }],
+        "revoked": [],
+        "capture": {
+            "captured_at": "2026-11-29T00:00:00Z",
+            "source": "authenticated-snp-attestation-report",
+            "report_sha256": format!("sha256:{}", "22".repeat(32)),
+        },
+    });
+    reference["attestation"]["machine_custody"] = json!({
+        "custodian": "synthetic-test-inventory",
+        "inventory_ref": "https://inventory.invalid/synthetic/snp",
+    });
+    let reference = sign_with_synthetic_key(reference);
     let leaf = base64::engine::general_purpose::STANDARD
         .decode(
             TLS_LEAF
@@ -207,7 +231,7 @@ fn verify_tdx_with_history_and_options(
         ask_pem: Some(ASK),
         vcek_pem: Some(VCEK),
         snp_reference: Some(&reference),
-        registry: Some(registry),
+        registry,
         registry_history,
         min_revision: None,
         tls_leaf_der: Some(&leaf),
@@ -233,6 +257,56 @@ fn verify_pins_piid_only_after_signature_and_measurement_checks() {
 }
 
 #[test]
+fn tdx_backend_without_a_signed_registry_fails_closed() {
+    let signing_key = registry_public_key();
+    let verdict = verify_tdx_with_history_and_options(
+        None,
+        Some(&verified_platform()),
+        Some(&signing_key),
+        Some(RAW_QUOTE),
+        None,
+    );
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains("FAIL tdx-registry")
+            && report.contains("signed v2 registry is required")
+            && !report.contains("PASS tdx-machine-identity"),
+        "TDX evidence cannot bypass its mandatory authenticated active identity by omitting the registry:\n{report}"
+    );
+}
+
+#[test]
+fn fresh_current_quote_binds_to_the_stable_piid_not_the_historical_capture_quote() {
+    let registry = signed_registry(Some(required_identity()));
+    let current = kv::VerifiedTdxCollateral::from_verified_intel_pck(
+        kv::TdxPckCa::PlatformCa,
+        Some(PIID),
+        &quote_sha256(OTHER_RAW_QUOTE),
+        kv::TdxCollateralVerifier::IntelTrustAuthority,
+    )
+    .expect("fresh caller-nonced quote verified against the same physical PIID");
+    assert_ne!(
+        registry["records"][0]["machine_identity"]["capture"]["quote_sha256"],
+        json!(current.quote_sha256()),
+        "the regression needs distinct historical-capture and current-quote digests"
+    );
+    let signing_key = registry_public_key();
+
+    let verdict = verify_tdx_with_optional_key_and_quote(
+        &registry,
+        Some(&current),
+        Some(&signing_key),
+        Some(OTHER_RAW_QUOTE),
+    );
+    let report = verdict.report();
+    assert!(
+        verdict.pass && report.contains("PASS tdx-machine-identity"),
+        "a fresh current quote and verifier must bind their exact raw bytes to the stable signed PIID, not replay the discovery quote or verifier:\n{report}"
+    );
+}
+
+#[test]
 fn stale_signed_registry_cannot_accompany_a_newer_history_in_either_order() {
     let current = signed_registry(Some(required_identity()));
     let latest = signed_registry_revision(Some(revoked_identity()), 2, Some(&current));
@@ -245,7 +319,7 @@ fn stale_signed_registry_cannot_accompany_a_newer_history_in_either_order() {
             vec![&current, &latest]
         };
         let verdict = verify_tdx_with_history_and_options(
-            &current,
+            Some(&current),
             Some(&verified_platform()),
             Some(&signing_key),
             Some(RAW_QUOTE),
@@ -278,7 +352,7 @@ fn same_version_substitution_is_rejected_by_content_and_transition_digests() {
     let signing_key = registry_public_key();
 
     let verdict = verify_tdx_with_history_and_options(
-        &substituted,
+        Some(&substituted),
         Some(&verified_platform()),
         Some(&signing_key),
         Some(RAW_QUOTE),
@@ -306,7 +380,7 @@ fn genuine_signed_latest_registry_still_passes_in_either_history_order() {
             vec![&current, &latest]
         };
         let verdict = verify_tdx_with_history_and_options(
-            &latest,
+            Some(&latest),
             Some(&verified_platform()),
             Some(&signing_key),
             Some(RAW_QUOTE),
@@ -405,7 +479,7 @@ fn required_policy_without_verified_collateral_fails_closed() {
 }
 
 #[test]
-fn authenticated_optional_processor_ca_absence_is_explicitly_unavailable() {
+fn authenticated_optional_processor_ca_absence_fails_the_production_verdict() {
     let mut identity = required_identity();
     identity["policy"] = json!("optional");
     identity["active"] = json!([]);
@@ -422,10 +496,11 @@ fn authenticated_optional_processor_ca_absence_is_explicitly_unavailable() {
     let verdict = verify_tdx(&registry, Some(&collateral));
     let report = verdict.report();
     assert!(
-        verdict.pass
-            && report.contains("UNAVAILABLE tdx-machine-identity")
+        !verdict.pass
+            && report.contains("policy must be required")
+            && !report.contains("UNAVAILABLE tdx-machine-identity")
             && !report.contains("PASS tdx-machine-identity"),
-        "optional absence must not be mislabeled as an identity pass:\n{report}"
+        "Processor CA PIID absence is diagnostic, never a successful production policy fallback:\n{report}"
     );
 }
 
@@ -452,16 +527,113 @@ fn measurement_mismatch_withholds_identity_decision_even_after_signature_verifie
 }
 
 #[test]
-fn authenticated_legacy_record_is_explicitly_unpinned_without_collateral() {
+fn authenticated_active_record_without_identity_or_custody_fails_closed() {
     let registry = signed_registry(None);
     let verdict = verify_tdx(&registry, None);
     let report = verdict.report();
     assert!(
-        verdict.pass
-            && report.contains("UNPINNED tdx-machine-identity legacy registry record")
+        !verdict.pass
+            && report.contains("tdx-machine-identity")
+            && report.contains("machine_identity and machine_custody are required")
+            && !report.contains("UNPINNED tdx-machine-identity")
             && !report.contains("PASS tdx-machine-identity"),
-        "legacy identity absence is disclosed, not an allowlist pass:\n{report}"
+        "v2 active records cannot fall back to identity-neutral legacy acceptance:\n{report}"
     );
+}
+
+#[test]
+fn a_nonmatching_active_record_cannot_hide_missing_identity_behind_a_valid_match() {
+    for legacy_first in [false, true] {
+        let selected = signed_registry(Some(required_identity()))["records"][0].clone();
+        let mut nonmatching = signed_registry(None)["records"][0].clone();
+        nonmatching["id"] = json!("nonmatching-active-legacy");
+        nonmatching["measurements"]["mrtd"] = json!(format!("hex:{}", "cd".repeat(48)));
+        let records = if legacy_first {
+            vec![nonmatching, selected]
+        } else {
+            vec![selected, nonmatching]
+        };
+        let mut registry = signed_registry(None);
+        registry["records"] = json!(records);
+        registry.as_object_mut().unwrap().remove("signature");
+        let content = kv::content_hash(&registry);
+        let transition = kv::transition_hash(&content, kv::GENESIS_PREVIOUS);
+        registry["chain"]["content_hash"] = json!(content);
+        registry["chain"]["transition_hash"] = json!(transition);
+        let registry = sign_with_synthetic_key(registry);
+
+        let verdict = verify_tdx(&registry, Some(&verified_platform()));
+        let report = verdict.report();
+        assert!(
+            !verdict.pass
+                && report.contains("nonmatching-active-legacy")
+                && report.contains("machine_identity and machine_custody are required")
+                && !report.contains("PASS tdx-machine-identity"),
+            "all active records must be authenticated and valid, not just the measurement match legacy_first={legacy_first}:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn a_nonmatching_active_record_cannot_hide_an_optional_policy() {
+    let selected = signed_registry(Some(required_identity()))["records"][0].clone();
+    let mut nonmatching = selected.clone();
+    nonmatching["id"] = json!("nonmatching-active-optional");
+    nonmatching["measurements"]["mrtd"] = json!(format!("hex:{}", "cd".repeat(48)));
+    nonmatching["machine_identity"]["policy"] = json!("optional");
+    nonmatching["machine_identity"]["active"] = json!([]);
+    nonmatching["machine_identity"]["capture"]["pck_ca"] = json!("processor-ca");
+    let mut registry = signed_registry(None);
+    registry["records"] = json!([nonmatching, selected]);
+    registry.as_object_mut().unwrap().remove("signature");
+    let content = kv::content_hash(&registry);
+    let transition = kv::transition_hash(&content, kv::GENESIS_PREVIOUS);
+    registry["chain"]["content_hash"] = json!(content);
+    registry["chain"]["transition_hash"] = json!(transition);
+    let registry = sign_with_synthetic_key(registry);
+
+    let verdict = verify_tdx(&registry, Some(&verified_platform()));
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains("nonmatching-active-optional")
+            && report.contains("policy must be required")
+            && !report.contains("PASS tdx-machine-identity"),
+        "every active signed identity mandate must be production-required, even on a nonmatching record:\n{report}"
+    );
+}
+
+#[test]
+fn retired_audit_records_may_lack_identity_and_are_never_selected() {
+    for retired_first in [false, true] {
+        let selected = signed_registry(Some(required_identity()))["records"][0].clone();
+        let mut retired = signed_registry(None)["records"][0].clone();
+        retired["id"] = json!("retired-audit-without-identity");
+        retired["status"] = json!("retired");
+        let records = if retired_first {
+            vec![retired, selected]
+        } else {
+            vec![selected, retired]
+        };
+        let mut registry = signed_registry(None);
+        registry["records"] = json!(records);
+        registry.as_object_mut().unwrap().remove("signature");
+        let content = kv::content_hash(&registry);
+        let transition = kv::transition_hash(&content, kv::GENESIS_PREVIOUS);
+        registry["chain"]["content_hash"] = json!(content);
+        registry["chain"]["transition_hash"] = json!(transition);
+        let registry = sign_with_synthetic_key(registry);
+
+        let verdict = verify_tdx(&registry, Some(&verified_platform()));
+        let report = verdict.report();
+        assert!(
+            verdict.pass
+                && report.contains("PASS registry-match record synthetic-tdx-piid-record")
+                && report.contains("PASS tdx-machine-identity")
+                && !report.contains("PASS registry-match record retired-audit-without-identity"),
+            "only active records require current identity proof; retired audit entries stay unselectable retired_first={retired_first}:\n{report}"
+        );
+    }
 }
 
 #[test]

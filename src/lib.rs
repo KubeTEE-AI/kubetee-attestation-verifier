@@ -24,19 +24,20 @@
 //!      P-256/SHA-256 signature over the quote-bound `report_data` verifies
 //!      under the **per-boot in-guest generated** key the v2 statement
 //!      commits (zero-operator trust).
-//!   6. **Machine identity (AMD `CHIP_ID`)** — an optional, versioned
-//!      (`kubetee.snp-instance-identities/1`) allowlist in the signed
-//!      reference document. Evaluated only after BOTH the AMD report and the
-//!      reference signature are authenticated; fail-closed for every
-//!      malformed/missing/inactive/mismatched/tampered pin. A reference
-//!      without the block is explicitly UNPINNED (legacy behavior preserved
-//!      only when the policy is absent).
-//!   7. **Machine identity (Intel TDX `PIID`)** — a versioned
-//!      (`kubetee.tdx-instance-identities/1`) per-record allowlist, evaluated
-//!      only after registry history/signature authentication and active
-//!      measurement selection. It consumes typed metadata from the caller's
-//!      already-successful Intel TDX/PCK verification path, never raw relay
-//!      claims or a boolean verification label.
+//!   6. **Machine identity (AMD `CHIP_ID`)** — a required, versioned
+//!      (`kubetee.snp-instance-identities/1`) allowlist and custody block in
+//!      the signed reference document whenever a reference is supplied.
+//!      Evaluated only after BOTH the AMD report and the reference signature
+//!      are authenticated; missing identity/custody, including legacy
+//!      UNPINNED, fails production verification. Hardware-only callers that
+//!      omit the reference make no machine-identity claim.
+//!   7. **Machine identity (Intel TDX `PIID`)** — a required versioned
+//!      (`kubetee.tdx-instance-identities/1`) identity, custody block and
+//!      nonempty active allowlist on EVERY current active registry record,
+//!      authenticated by registry history/signature verification before active
+//!      measurement selection. Current collateral comes only from the
+//!      caller's successful Intel TDX/PCK path and binds its exact presented
+//!      raw quote, while the PIID is stable across fresh caller-nonced quotes.
 //!
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass.
@@ -111,8 +112,8 @@ pub struct VerifyInput<'a> {
     /// Metadata returned by the caller's actual, successful Intel TDX/PCK
     /// verification path. This is not parsed from relay JSON and has no
     /// `verified` boolean: its type is the explicit post-verification boundary.
-    /// A TDX identity policy always fails closed when this is absent; optional
-    /// policy relaxes only a verified Processor CA's legitimate PIID absence.
+    /// A TDX identity policy always fails closed when this is absent. Optional
+    /// policy, Processor CA PIID absence and UNPINNED are never waivers.
     pub tdx_collateral: Option<&'a VerifiedTdxCollateral>,
     /// Optional additional served registry revisions (ascending or unordered).
     /// When `Some`, the whole run is verified as one chain-linked history;
@@ -136,11 +137,9 @@ pub struct VerifyInput<'a> {
     /// machine-identity expectation:
     /// a policy=required pin is fail-closed against an unauthenticated
     /// reference, so an absent key is a FAIL (never an unchecked PASS) there.
-    /// Legacy references (neither `attestation.machine_identity` nor
-    /// `attestation.machine_custody`) keep their historical behavior (no
-    /// signature check, explicitly UNPINNED); a reference carrying
-    /// `machine_custody` without a non-null `machine_identity` also fails
-    /// closed (both-or-neither/malformed, never an unchecked PASS).
+    /// References without `attestation.machine_identity` and custody also fail
+    /// production verification: legacy UNPINNED is disabled. A reference
+    /// carrying only one of the two blocks fails malformed/both-required.
     pub signing_key_b64url: Option<&'a str>,
     /// The `now` used for record expiry (defaults to wall-clock UTC).
     pub now_iso: Option<&'a str>,
@@ -295,8 +294,9 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                                 .push(format!(
                                     "PASS snp-machine-identity chip_id allowlisted chip_id={chip_id}"
                                 )),
-                            Ok(registry::SnpIdentityMatch::Unpinned) => lines.push(
-                                "PASS snp-machine-identity UNPINNED legacy reference (chip_id not checked)"
+                            Ok(registry::SnpIdentityMatch::Unpinned) => fail(
+                                &mut lines,
+                                "snp-machine-identity: production v2 requires signed machine_identity and machine_custody; legacy UNPINNED is disabled"
                                     .to_string(),
                             ),
                             Err(e) => fail(&mut lines, format!("{e}")),
@@ -323,6 +323,13 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             }
             lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
         }
+    }
+    if input.registry.is_none() && tdx_evidence_node(input.raw).is_some() {
+        fail(
+            &mut lines,
+            "tdx-registry: a signed v2 registry is required for TDX backend evidence; no identity-neutral verification is possible"
+                .to_string(),
+        );
     }
     if let Some(registry) = input.registry {
         // (3.5) Anti-rollback: chain + monotonic floor (Phase 6 §3.2). Runs for
@@ -425,12 +432,14 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                                 }) => lines.push(format!(
                                     "PASS tdx-machine-identity platform_instance_id allowlisted platform_instance_id={platform_instance_id}"
                                 )),
-                                Ok(TdxIdentityMatch::Unavailable) => lines.push(
-                                    "UNAVAILABLE tdx-machine-identity verified Processor CA PCK collateral has no platform_instance_id (no identity PASS)"
+                                Ok(TdxIdentityMatch::Unavailable) => fail(
+                                    &mut lines,
+                                    "tdx-machine-identity: verified Processor CA PIID absence is diagnostic only; production active policy and a nonempty Platform CA PIID list are required"
                                         .to_string(),
                                 ),
-                                Ok(TdxIdentityMatch::Unpinned) => lines.push(
-                                    "UNPINNED tdx-machine-identity legacy registry record (platform_instance_id not checked)"
+                                Ok(TdxIdentityMatch::Unpinned) => fail(
+                                    &mut lines,
+                                    "tdx-machine-identity: active record machine_identity and machine_custody are required; legacy UNPINNED is disabled"
                                         .to_string(),
                                 ),
                                 Err(e) => fail(&mut lines, format!("{e}")),

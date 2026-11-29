@@ -2,8 +2,9 @@
 //! verifier. Every signed test token uses a deterministic test-only P-256 key;
 //! the live capture remains the independently produced draft-04 fixture.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 use kubetee_attestation_verifier as kv;
-use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
+use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -67,6 +68,39 @@ fn jwks(seed: u8, kid: Option<&str>) -> Value {
     json!({"keys": [key]})
 }
 
+fn production_reference(envelope: &kv::Envelope) -> (Value, String) {
+    let mut reference = json(REFERENCE);
+    reference["attestation"]["machine_identity"] = json!({
+        "schema": "kubetee.snp-instance-identities/1",
+        "policy": "required",
+        "active": [{
+            "type": "amd-sev-snp-chip-id",
+            "chip_id": hex::encode(envelope.snp.chip_id),
+        }],
+        "revoked": [],
+        "capture": {
+            "captured_at": NOW,
+            "source": "authenticated-snp-attestation-report",
+            "report_sha256": format!("sha256:{}", "22".repeat(32)),
+        },
+    });
+    reference["attestation"]["machine_custody"] = json!({
+        "custodian": "synthetic-ear-test-inventory",
+        "inventory_ref": "https://inventory.invalid/synthetic/ear/snp",
+    });
+    reference.as_object_mut().unwrap().remove("signature");
+    let signing = EdSigningKey::from_bytes(&[0x24; 32]);
+    let signature = signing.sign(kv::envelope::jcs(&reference).as_bytes());
+    reference["signature"] = json!({
+        "alg": "ed25519",
+        "key_id": "synthetic-ear-production-reference-key",
+        "canonicalization": "RFC8785-without-signature-member",
+        "sig": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+    });
+    let public_key = URL_SAFE_NO_PAD.encode(signing.verifying_key().to_bytes());
+    (reference, public_key)
+}
+
 /// Sign a structurally real EAR with a test key. The embedded JWK and x5c are
 /// deliberately unrelated attacker input: verification must use only policy.
 fn sign_claims_with_header(
@@ -113,7 +147,7 @@ fn run_raw(
         }
     }
     let envelope = kv::parse_envelope(&raw.to_string()).expect("v2 envelope parses");
-    let reference = json(REFERENCE);
+    let (reference, reference_signing_key) = production_reference(&envelope);
     let policy = pinned_jwks.as_ref().map(|jwks| kv::EarVerificationPolicy {
         jwks,
         expected_issuer,
@@ -133,7 +167,7 @@ fn run_raw(
         min_revision: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
-        signing_key_b64url: Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
+        signing_key_b64url: Some(&reference_signing_key),
         now_iso,
         ear_policy: policy.as_ref(),
     })
@@ -631,12 +665,26 @@ fn fixture_path(name: &str) -> String {
     format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
-fn verifier_command(evidence_name: &str) -> Command {
+fn verifier_command(evidence_name: &str, label: &str) -> Command {
+    let evidence_path = fixture_path(evidence_name);
+    let evidence = std::fs::read_to_string(&evidence_path).expect("read CLI evidence");
+    let envelope = kv::parse_envelope(&evidence).expect("CLI evidence envelope");
+    let (reference, signing_key) = production_reference(&envelope);
+    let reference_path = std::env::temp_dir().join(format!(
+        "kubetee-trustee-ear-{label}-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &reference_path,
+        serde_json::to_vec(&reference).expect("serialize signed synthetic SNP reference"),
+    )
+    .expect("write signed synthetic SNP reference");
+    let reference_path = reference_path.to_string_lossy().into_owned();
     let mut command = Command::new(env!("CARGO_BIN_EXE_kubetee-attestation-verifier"));
     command.args([
         "verify",
         "--evidence",
-        &fixture_path(evidence_name),
+        &evidence_path,
         "--kds=false",
         "--ark",
         &fixture_path("ark.pem"),
@@ -645,7 +693,9 @@ fn verifier_command(evidence_name: &str) -> Command {
         "--vcek",
         &fixture_path("vcek_v11.pem"),
         "--reference",
-        &fixture_path("reference_v11.json"),
+        &reference_path,
+        "--signing-key",
+        &signing_key,
         "--now-iso",
         NOW,
     ]);
@@ -654,7 +704,7 @@ fn verifier_command(evidence_name: &str) -> Command {
 
 #[test]
 fn cli_present_ear_without_policy_fails_closed() {
-    let output = verifier_command("live_evidence_v11.json")
+    let output = verifier_command("live_evidence_v11.json", "without-policy")
         .output()
         .expect("run verifier CLI");
     assert_eq!(output.status.code(), Some(1));
@@ -667,7 +717,7 @@ fn cli_present_ear_without_policy_fails_closed() {
 
 #[test]
 fn cli_complete_pinned_policy_verifies() {
-    let output = verifier_command("live_evidence_v11.json")
+    let output = verifier_command("live_evidence_v11.json", "complete-policy")
         .args([
             "--ear-jwks",
             &fixture_path("trustee_as_jwks_v11.json"),
@@ -689,7 +739,7 @@ fn cli_complete_pinned_policy_verifies() {
 
 #[test]
 fn cli_partial_pinned_policy_is_a_usage_error() {
-    let output = verifier_command("live_evidence_v11.json")
+    let output = verifier_command("live_evidence_v11.json", "partial-policy")
         .args(["--ear-jwks", &fixture_path("trustee_as_jwks_v11.json")])
         .output()
         .expect("run verifier CLI");

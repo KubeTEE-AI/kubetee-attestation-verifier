@@ -26,9 +26,13 @@ pub enum TdxCollateralVerifier {
     IntelTrustAuthority,
 }
 
-/// Metadata returned by an external, already-successful Intel TDX/PCK path.
+/// Current metadata returned by an external, already-successful Intel TDX/PCK path.
+/// `quote_sha256` is the digest of the exact fresh raw quote presented on THIS
+/// connection; the verifier independently recomputes that raw-byte binding.
+/// The stable PIID is matched to signed active[] entries. Neither value is an
+/// equality check against the producer's historical discovery quote hash.
 ///
-/// Constructing this value is a trust-boundary assertion by the caller, not a
+/// Construction is a trust-boundary assertion by the caller, not a
 /// certificate-chain or quote-signature verification operation. No boolean
 /// `verified` marker, host label, or raw relay claims can stand in for it.
 #[derive(Debug, Clone)]
@@ -145,6 +149,12 @@ pub struct TdxRevokedIdentity {
     pub reason: String,
 }
 
+/// Signed producer-side discovery metadata. `quote_sha256` and `verifier`
+/// record the exact verified quote and Intel path used when the operator
+/// originally discovered the stable PIID. They prove signed discovery
+/// provenance, not replay of that quote on the current connection; therefore
+/// the verifier validates their format/provenance but does not compare them to
+/// current collateral. `pck_ca` remains bound to current verified collateral.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TdxIdentityCapture {
@@ -362,15 +372,9 @@ fn validate_identity_entries(identity: &TdxMachineIdentity) -> Result<(), Regist
     Ok(())
 }
 
-/// Match a selected registry record against typed, already-verified collateral.
-/// The caller must first authenticate the registry signature and select the
-/// record with the active measurement matcher. This matcher never authenticates
-/// registry JSON or Intel evidence itself.
-pub fn match_tdx_machine_identity(
+pub(crate) fn required_tdx_identity_values(
     record: &Record,
-    tdx_evidence: &serde_json::Value,
-    collateral: Option<&VerifiedTdxCollateral>,
-) -> Result<TdxIdentityMatch, RegistryError> {
+) -> Result<(&serde_json::Value, &serde_json::Value), RegistryError> {
     if record.attestation.is_some() {
         return Err(identity_error(
             "malformed: machine_identity and machine_custody must be direct records[] fields, not entry.attestation",
@@ -378,32 +382,51 @@ pub fn match_tdx_machine_identity(
     }
     let identity_value = record.machine_identity.as_ref();
     let custody_value = record.machine_custody.as_ref();
-    let (Some(identity_value), Some(custody_value)) = (identity_value, custody_value) else {
-        if identity_value.is_none() && custody_value.is_none() {
-            return Ok(TdxIdentityMatch::Unpinned);
-        }
-        return Err(identity_error(
-            "machine_custody and machine_identity must both be present or both be absent",
-        ));
-    };
+    match (identity_value, custody_value) {
+        (Some(identity), Some(custody)) => Ok((identity, custody)),
+        (None, None) => Err(identity_error(format!(
+            "active record {}: machine_identity and machine_custody are required for production v2 verification",
+            record.id
+        ))),
+        _ => Err(identity_error(
+            "machine_custody and machine_identity must both be present",
+        )),
+    }
+}
+
+pub(crate) fn validate_required_tdx_record_metadata(
+    record: &Record,
+) -> Result<TdxMachineIdentity, RegistryError> {
+    let (identity_value, custody_value) = required_tdx_identity_values(record)?;
     let identity: TdxMachineIdentity = serde_json::from_value(identity_value.clone())
         .map_err(|error| identity_error(format!("malformed: {error}")))?;
     let custody: TdxMachineCustody = serde_json::from_value(custody_value.clone())
         .map_err(|error| custody_error(format!("malformed: {error}")))?;
-    validate_identity_entries(&identity)?;
-    match identity.capture.pck_ca {
-        TdxPckCa::ProcessorCa if !identity.active.is_empty() => {
-            return Err(identity_error(
-                "malformed: Processor CA identity metadata requires active=[]",
-            ));
-        }
-        TdxPckCa::PlatformCa if identity.active.is_empty() => {
-            return Err(identity_error(
-                "malformed: Platform CA identity metadata requires nonempty active",
-            ));
-        }
-        _ => {}
+    if identity.schema != TDX_MACHINE_IDENTITY_SCHEMA {
+        return Err(identity_error(format!(
+            "schema must be {TDX_MACHINE_IDENTITY_SCHEMA}: {}",
+            identity.schema
+        )));
     }
+    if identity.policy != TdxIdentityPolicy::Required {
+        return Err(identity_error(format!(
+            "active record {}: policy must be required for production v2 verification",
+            record.id
+        )));
+    }
+    if identity.active.is_empty() {
+        return Err(identity_error(format!(
+            "active record {}: active PIID list must be nonempty",
+            record.id
+        )));
+    }
+    if identity.capture.pck_ca != TdxPckCa::PlatformCa {
+        return Err(identity_error(format!(
+            "active record {}: production PIID identities require capture.pck_ca=platform-ca",
+            record.id
+        )));
+    }
+    validate_identity_entries(&identity)?;
     if custody.custodian.trim().is_empty() {
         return Err(custody_error("custodian must be nonempty"));
     }
@@ -411,14 +434,6 @@ pub fn match_tdx_machine_identity(
         return Err(custody_error("inventory_ref must be nonempty"));
     }
     validate_absolute_uri(&custody.inventory_ref)?;
-    let collateral = collateral
-        .ok_or_else(|| identity_error("verified Intel PCK collateral is required (fail-closed)"))?;
-    if identity.schema != TDX_MACHINE_IDENTITY_SCHEMA {
-        return Err(identity_error(format!(
-            "schema must be {TDX_MACHINE_IDENTITY_SCHEMA}: {}",
-            identity.schema
-        )));
-    }
     validate_rfc3339(&identity.capture.captured_at, "capture.captured_at")?;
     if identity.capture.source != TDX_IDENTITY_CAPTURE_SOURCE {
         return Err(identity_error(format!(
@@ -436,22 +451,31 @@ pub fn match_tdx_machine_identity(
             "capture.quote_sha256 must be sha256: followed by 64 lowercase hex characters",
         ));
     }
+    Ok(identity)
+}
+
+/// Match a selected registry record against typed, already-verified collateral.
+/// The caller must first authenticate the registry signature and select the
+/// record with the active measurement matcher. This matcher never authenticates
+/// registry JSON or Intel evidence itself.
+pub fn match_tdx_machine_identity(
+    record: &Record,
+    tdx_evidence: &serde_json::Value,
+    collateral: Option<&VerifiedTdxCollateral>,
+) -> Result<TdxIdentityMatch, RegistryError> {
+    let identity = validate_required_tdx_record_metadata(record)?;
+    let collateral = collateral
+        .ok_or_else(|| identity_error("verified Intel PCK collateral is required (fail-closed)"))?;
     if identity.capture.pck_ca != collateral.pck_ca {
         return Err(identity_error(format!(
             "capture.pck_ca does not match verified collateral: {:?} != {:?}",
             identity.capture.pck_ca, collateral.pck_ca
         )));
     }
-    if identity.capture.quote_sha256 != collateral.quote_sha256 {
-        return Err(identity_error(
-            "capture.quote_sha256 does not match verified collateral",
-        ));
-    }
-    if identity.capture.verifier != collateral.verifier {
-        return Err(identity_error(
-            "capture.verifier does not match verified collateral",
-        ));
-    }
+    // The signed capture records how the operator discovered the stable PIID;
+    // its quote digest and verifier describe that historical operation only.
+    // Fresh caller nonces make the current quote bytes/digest differ, and a
+    // different Intel verification service may authenticate this connection.
     // Only the exact raw-quote field on the selected TDX evidence node is
     // authoritative. Parsed claims/register JSON is never a quote preimage.
     let raw_quote = tdx_evidence

@@ -54,22 +54,15 @@ enum Cmd {
         /// signature is verified against the built-in pinned key
         /// (`registry::DEFAULT_SIGNING_KEY_B64URL`, the `public_key.x` of
         /// `tee-measurements-signing-key-2026.json`) — never skipped. Only the
-        /// explicit `--no-reference-signature` opt-out runs unpinned (legacy
-        /// debugging), and even there a reference carrying
-        /// `attestation.machine_identity` / `attestation.machine_custody`
-        /// still fails closed (unauthenticated identity expectation — never an
-        /// identity PASS). Conflicts with `--no-reference-signature`.
+        /// explicit `--no-reference-signature` diagnostic opt-out cannot restore
+        /// legacy UNPINNED acceptance: every supplied reference still needs a
+        /// signed identity mandate to produce a full production PASS.
         #[arg(long, conflicts_with = "no_reference_signature")]
         signing_key: Option<String>,
-        /// Legacy debugging only: skip reference signature verification
-        /// entirely (the unpinned mode). The default verifies the reference
-        /// signature against the built-in pinned key, so this flag is the ONLY
-        /// unpinned path; it cannot be combined with `--signing-key`. A
-        /// reference carrying a machine-identity expectation still fails
-        /// closed here (`snp-machine-identity: policy=required identity
-        /// expectation is unauthenticated without a pinned signing key
-        /// (fail-closed)`, or the `machine_custody` both-or-neither FAIL) —
-        /// never an identity PASS from an unauthenticated reference.
+        /// Diagnostics only: skip reference signature verification. This never
+        /// restores old UNPINNED success. A present identity expectation fails
+        /// unauthenticated, and an identity-less legacy reference fails the
+        /// mandatory identity check. No flag opts back into legacy acceptance.
         #[arg(long, conflicts_with = "signing_key")]
         no_reference_signature: bool,
         /// Local externally pinned Trustee Attestation Service JWKS JSON.
@@ -239,11 +232,9 @@ fn main() {
                 _ => unreachable!("clap requires a complete EAR policy"),
             };
 
-            // Fail closed: an omitted --signing-key verifies the reference
-            // signature against the built-in pinned key — never skipped. Only
-            // the explicit --no-reference-signature opt-out runs unpinned
-            // (legacy debugging), and identity-carrying references still fail
-            // closed there inside `kv::verify`.
+            // Fail closed: an omitted --signing-key verifies against the
+            // built-in pinned key. The explicit opt-out cannot waive the v2
+            // identity mandate or produce legacy UNPINNED success.
             let signing_key_b64url = if no_reference_signature {
                 None
             } else {

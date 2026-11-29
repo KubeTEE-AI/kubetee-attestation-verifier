@@ -101,26 +101,32 @@ fn website_required_record_pins_the_allowlisted_piid() {
 }
 
 #[test]
-fn website_optional_processor_record_is_unavailable_not_pinned() {
+fn website_optional_processor_record_is_rejected_by_production_policy() {
     let records = records();
-    let matched = kv::match_tdx_machine_identity(
+    let error = kv::match_tdx_machine_identity(
         record(&records, "website-conformance-optional"),
         &evidence(),
         Some(&collateral(kv::TdxPckCa::ProcessorCa)),
     )
-    .expect("builder optional Processor CA shape must verify");
-    assert_eq!(matched, kv::TdxIdentityMatch::Unavailable);
+    .expect_err("the signed legacy Optional shape is retained only for rejection");
+    assert!(
+        error.to_string().contains("policy must be required"),
+        "{error}"
+    );
 }
 
 #[test]
-fn website_legacy_record_is_unpinned_only_without_identity_metadata() {
+fn website_retired_legacy_record_cannot_pin_identity_when_matched_directly() {
     let records = records();
     let legacy = record(&records, "website-conformance-legacy");
     assert!(legacy.machine_identity.is_none() && legacy.machine_custody.is_none());
-    assert_eq!(
-        kv::match_tdx_machine_identity(legacy, &json!({}), None)
-            .expect("genuinely legacy records need neither collateral nor raw quote"),
-        kv::TdxIdentityMatch::Unpinned
+    let error = kv::match_tdx_machine_identity(legacy, &json!({}), None)
+        .expect_err("the signed legacy absence fixture proves rejection, not acceptance");
+    assert!(
+        error
+            .to_string()
+            .contains("machine_identity and machine_custody are required"),
+        "{error}"
     );
 }
 

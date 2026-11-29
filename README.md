@@ -1,7 +1,7 @@
 # kubetee-attestation-verifier
 
 Independent, **fail-closed** AMD SEV-SNP verifier for the KubeTEE TEE
-attestation envelope (`kubetee.attestation.v1`). A third party — Chutes, SayGM,
+attestation envelope (`kubetee.attestation.v2`). A third party — Chutes, SayGM,
 gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidence
 **without trusting any KubeTEE-owned endpoint**.
 
@@ -11,7 +11,7 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 |---|-------|-------------------|-----------|
 | 1 | **AMD chain** ARK→ASK→VCEK | `cert_chain` (or AMD KDS) | AMD root key (built into `sev`) |
 | 2 | **Report signature** | SNP report ECDSA P-384/SHA-384 over `to_bytes()[..0x2a0]` | the VCEK from (1) |
-| 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the caller's nonce + served keyset digest |
+| 3 | **Request binding** | `report_data == SHA-384(tag ‖ framed(pkix,nonce,context)) ‖ 16 zeros` | the caller's nonce + served keyset digest |
 | 4 | **Reference measurement** | `measurement` / `host_data` / `report_version` match `tee-measurements.json` (SNP) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
 | 5 | **TLS key possession** | TLS leaf SPKI SHA-256 == `spki_sha256` in the quote-bound keyset + a signature over the nonce | the TEE-attested keyset |
 | 6 | **Machine identity (CHIP_ID)** | SNP report `chip_id` matches an `active` entry in the signed `attestation.machine_identity` allowlist (`kubetee.snp-instance-identities/1`) | the signed `.well-known` docs (Ed25519) |
@@ -53,6 +53,7 @@ openssl s_client -connect llm.kubetee.ai:443 -servername llm.kubetee.ai \
 kubetee-attestation-verifier verify \
   --evidence evidence.json --kds=false \
   --reference reference.json \
+  --registry registry.json \
   --signing-key "$(jq -r '.public_key.x' signing_key.json)" \
   --tls-leaf tls_leaf.der \
   --tls-domain llm.kubetee.ai
@@ -92,10 +93,10 @@ kubetee-attestation-verifier verify \
   --reference reference.json
 ```
 
-`--registry registry.json` matches a **relayed TDX backend**'s registers
-(`evidence.tdx`) against `tee-measurements-registry.json`. On a pure SNP
-gateway envelope (no TDX relay) that check is **skipped** — the SNP
-`reference-measurement` check is the applicable one there.
+TDX backend evidence REQUIRES `--registry registry.json`. Its signed active
+checks match the relayed registers and validate every active record's required
+PIID identity/custody. On a pure SNP gateway envelope (no TDX relay) the TDX
+check is skipped; the signed SNP reference identity check applies instead.
 
 Diagnostics — see the KDS query + the 672-byte signed body:
 
@@ -105,8 +106,8 @@ kubetee-attestation-verifier inspect evidence.json
 
 ## Machine identity (AMD `CHIP_ID`) pinning
 
-The signed SNP reference (`tee-measurements.json`) may carry a versioned,
-optional machine-identity expectation:
+A supplied SNP reference (`tee-measurements.json`) MUST carry signed,
+versioned machine identity and custody in full production verification:
 
 ```json
 "attestation": {
@@ -124,62 +125,25 @@ optional machine-identity expectation:
 ```
 
 * `chip_id` is the AMD SEV-SNP `CHIP_ID`: **64 bytes / 128 lowercase hex**.
-* `active[]` must be nonempty; `revoked[]` may be empty (an active-only initial
-  record is valid). Every entry in both collections is fully validated,
-  including revocation metadata (`revoked_at`, `reason`).
-* **Fail-closed** when the policy is present: missing, empty, malformed,
-  wrong-length, revoked/inactive, non-matching, or post-signature-tampered
-  `CHIP_ID` values all FAIL. The identity decision is only made after BOTH the
-  AMD report verification and the reference Ed25519 signature verification
-  pass — an unauthenticated expectation is a FAIL, never an unchecked PASS.
-* **Tamper-evidence comes from the reference signature check.** The
-  `attestation.machine_identity` block is only tamper-evident when the
-  reference's Ed25519 signature is verified against a pinned key
-  (`--signing-key`, defaulting to the built-in `DEFAULT_SIGNING_KEY_B64URL` =
-  the `public_key.x` of `tee-measurements-signing-key-2026.json`) — that
-  signature is what a post-signature edit of the allowlist breaks. A tampered
-  block FAILs `reference-signature` and the identity decision is withheld
-  (`SKIP snp-machine-identity reference-unauthenticated`) — never an identity
-  PASS.
-* **Omitting `--signing-key` fails closed against the built-in pinned key.**
-  The CLI verifies the reference signature against
-  `registry::DEFAULT_SIGNING_KEY_B64URL` by default — an unsigned or tampered
-  reference FAILs `reference-signature` and the verdict is FAIL. It is never
-  silently unpinned.
-* **Only the explicit `--no-reference-signature` opt-out is unpinned** (legacy
-  debugging): no reference signature check runs at all. The contract then has
-  three clauses:
-  1. a reference with **neither** `attestation.machine_identity` nor
-     `attestation.machine_custody` verifies as before
-     (`UNPINNED legacy reference (chip_id not checked)`);
-  2. a reference that DOES carry a **non-null `machine_identity` object** still
-     fails closed (`snp-machine-identity: policy=required identity expectation is
-     unauthenticated without a pinned signing key (fail-closed)`) instead of
-     being trusted;
-  3. a reference carrying **`machine_custody` without a non-null
-     `machine_identity`** also fails closed — the FAIL reason describes the
-     document shape: `snp-machine-custody: machine_custody and machine_identity
-     must either both be present or both be absent (fail-closed)`, and
-     `snp-machine-identity: malformed: machine_identity must be a non-null
-     object (fail-closed)` for a present-but-null identity block.
-* **`--signing-key` and `--no-reference-signature` conflict** and are rejected
-  together as a usage error (exit code `2`).
-* **Legacy behavior is preserved only when the policy is absent**: a reference
-  with neither `attestation.machine_identity` nor `attestation.machine_custody`
-  verifies (its signature is still checked by default; only
-  `--no-reference-signature` leaves it unchecked) and reports
-  `UNPINNED legacy reference (chip_id not checked)`.
-
-Status — **not production-live for TDX PIID**: the policy and matcher are a
-local, tested library implementation with synthetic identity material and keys.
-There is no new TDX identity publication, live PCK verifier integration,
-deployment, or live pin read-back in this change. Vendor machine custody remains
-a TCB caveat.
+  `active[]` must be nonempty; every active/revoked entry and revocation field
+  is validated, and revocation wins.
+* Missing identity or custody, Optional policy, malformed metadata and an
+  active-list mismatch all FAIL. The identity decision runs only after AMD
+  report verification and Ed25519 reference-signature verification. The former
+  `PASS snp-machine-identity UNPINNED legacy reference` behavior is disabled;
+  there is no flag that re-enables it.
+* The CLI verifies the signature against `DEFAULT_SIGNING_KEY_B64URL` when
+  `--signing-key` is omitted. `--no-reference-signature` remains only a
+  diagnostic for independent hardware findings: a present identity expectation
+  is unauthenticated, an identity-less reference fails its mandatory identity
+  check, and neither case can produce a production PASS. The two flags still
+  conflict (exit code `2`). Omitting the reference altogether makes no
+  machine-identity claim and does not manufacture one from unsigned fields.
 
 ## Machine identity (Intel TDX PIID) pinning
 
-A TDX registry record may carry `machine_identity` and separate
-`machine_custody` as **direct record fields** (not nested under `attestation`):
+Every current active TDX registry record MUST carry `machine_identity` and
+`machine_custody` as direct record fields (not under `attestation`):
 
 ```json
 "machine_identity": {
@@ -200,50 +164,45 @@ A TDX registry record may carry `machine_identity` and separate
 "machine_custody": {"custodian": "…", "inventory_ref": "https://…"}
 ```
 
-The identity is Intel's raw 16-byte `platform_instance` value from the SGX
+The PIID is Intel's raw 16-byte `platform_instance` value from the SGX
 extensions (OID `1.2.840.113741.1.13.1`), encoded as exactly 32 lowercase hex
-characters without GUID reformatting. This matches CoCo Trustee's Intel DCAP
-PCK parser and its optional `platform_instance_id` claim. Platform CA collateral
-must have a PIID; Processor CA collateral must not have one.
+characters without GUID reformatting.
 
-* `required` always needs an active, unrevoked matching PIID. A verified
-  Processor CA without a PIID still fails this policy.
-* `optional` permits only genuine no-PIID Processor CA collateral with
-  `active: []` and reports `UNAVAILABLE`, never `PASS tdx-machine-identity`.
-  Optional Platform CA metadata still requires nonempty `active`. Missing
-  collateral does NOT unlock absence: the Processor CA premise must be verified.
-* A present PIID requires a nonempty `active` allowlist and a match. Revocation
-  wins over active membership. Every active/revoked entry, all revocation
-  metadata, capture fields and both custody strings are strictly validated;
-  timestamps must be RFC3339 and `inventory_ref` an absolute URI. Unknown fields
-  are rejected rather than ignored.
-* Capture `pck_ca`, `quote_sha256`, and `verifier` must exactly match the typed
-  collateral. The selected TDX node's raw base64 `quote` is decoded and its
-  SHA-256 must independently equal collateral `quote_sha256`; missing/malformed
-  raw quote bytes or a different raw quote fails. Parsed register claims cannot
-  substitute for the raw quote. Valid verifier values are `intel-dcap` and
-  `intel-trust-authority`.
-* `VerifiedTdxCollateral::from_verified_intel_pck` is a typed boundary for
-  metadata returned by an **already-successful external Intel TDX/PCK
-  verification path**. Its constructor validates representation only; it does
-  not verify a certificate chain or quote. Relay JSON, host labels and a
-  `verified: true` flag cannot be used as this input.
-* `verify()` evaluates identity only after registry transition history, Ed25519
-  signature and active measurement selection all verify. Every matching active
-  record is considered: differing identity/custody metadata is an ambiguous
-  rejection independent of order, while exact duplicates are accepted.
-  Signature/measurement failures skip identity; an identity-bearing record
-  without a pinned key fails closed. The current CLI supplies no Intel
-  collateral, so any TDX identity policy fails closed there rather than
-  fabricating a verification result.
-* A selected legacy record with neither direct identity nor direct custody is
-  explicitly `UNPINNED`; it is not an identity PASS.
+* Production requires `policy: "required"`, a nonempty active PIID list and
+  `capture.pck_ca: "platform-ca"`. Optional is only a negative test class.
+  Processor CA no-PIID collateral is diagnostic, not a waiver: `Unavailable`
+  reaching `verify()` is a FAIL. The old TDX UNPINNED outcome is likewise a
+  FAIL, never an identity-neutral success.
+* **Producer capture metadata is not current collateral.** The signed capture's
+  `quote_sha256` and `verifier` describe the verified quote and Intel path the
+  operator used to discover the stable PIID. Their signed presence, format and
+  provenance are checked, but neither must equal this connection's collateral:
+  fresh caller nonces change quote bytes/hash, and a different Intel service may
+  perform current verification. Capture PCK CA and current PCK CA must match.
+* `VerifiedTdxCollateral::from_verified_intel_pck` is the typed boundary for an
+  **already-successful current Intel verification result**. Its current
+  `quote_sha256` MUST equal `SHA256(exact presented raw quote bytes)`: the
+  verifier base64-decodes only `evidence.quote`, recomputes SHA-256 and compares
+  that exact digest. Parsed claims cannot replace raw bytes. A different raw
+  quote, wrong current CA, wrong/nonallowlisted/revoked PIID or missing verified
+  collateral rejects. The stable PIID, not the historical capture-quote hash,
+  links fresh quotes to the signed instance.
+* `verify()` requires a signed registry whenever TDX backend evidence exists,
+  verifies anti-rollback history plus Ed25519 signature, then validates EVERY
+  current active record's complete identity/custody metadata before measurement
+  selection—not merely the selected match. A malformed or legacy active sibling
+  therefore cannot hide behind a valid matching record. Retired/revoked/
+  deprecated audit records may omit identity and are never selected.
+* `match_any_active_record` returns only the selected id;
+  `match_any_active_record_with_identity` returns its signature-covered record.
+  Direct low-level callers must authenticate history/signature before identity
+  matching. The CLI supplies no Intel collateral, so TDX full verification fails
+  closed rather than fabricating a current PCK result.
 
-`match_any_active_record` retains its id-only result for compatibility.
-`match_any_active_record_with_identity` returns the selected `Record`, including
-its direct signature-covered metadata. Direct callers of
-`match_tdx_machine_identity` must perform those registry authentication and
-measurement steps first; that matcher does not authenticate them itself.
+Status — this repository change updates the reference-verifier production
+contract and synthetic conformance tests only. It adds no live PCK integration,
+publication, deployment, service restart or live pin read-back; vendor machine
+custody remains a TCB caveat.
 
 ## Provenance
 
@@ -306,6 +265,6 @@ offline against frozen fixtures — no network needed at test time.
 
 * `kubetee-subnet/docs/CLIENT-FACING-ATTESTATION.md` — the client-facing
   contract this verifier implements.
-* `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` — the `kubetee.attestation.v1`
-  binding spec (report_data = `sha256(jcs(statement)) ‖ 32 zeros`).
+* `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` — the `kubetee.attestation.v2`
+  binding spec (`report_data = SHA-384(tag ‖ framed(pkix,nonce,context)) ‖ 16 zeros`).
 * `gm-miner/attestd/src/kubetee_verify` — the deployed gm-miner verifier.

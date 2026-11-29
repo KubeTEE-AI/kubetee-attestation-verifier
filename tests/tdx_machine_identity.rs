@@ -102,6 +102,8 @@ fn registry_matcher_returns_the_selected_records_identity_without_breaking_id_ap
                 "tee": "tdx",
                 "status": "active",
                 "measurements": {"mrtd": "cd".repeat(48)},
+                "machine_identity": selected.machine_identity.clone().unwrap(),
+                "machine_custody": selected.machine_custody.clone().unwrap(),
             },
             {
                 "id": "selected",
@@ -151,7 +153,60 @@ fn required_policy_pins_an_active_platform_ca_piid() {
 }
 
 #[test]
-fn optional_policy_is_unavailable_for_a_verified_processor_ca_without_piid() {
+fn current_pck_ca_piid_and_signed_allowlist_must_all_match() {
+    let signed = record(identity(
+        "required",
+        "platform-ca",
+        json!([active(PIID)]),
+        json!([]),
+    ));
+    let current_processor = kv::VerifiedTdxCollateral::from_verified_intel_pck(
+        kv::TdxPckCa::ProcessorCa,
+        None,
+        &quote_sha256(),
+        kv::TdxCollateralVerifier::IntelDcap,
+    )
+    .expect("synthetic current Processor CA result");
+    let ca_error = match_identity(&signed, Some(&current_processor))
+        .expect_err("a different current PCK CA must reject");
+    assert!(
+        ca_error
+            .to_string()
+            .contains("does not match verified collateral")
+    );
+
+    let wrong_current_piid = kv::VerifiedTdxCollateral::from_verified_intel_pck(
+        kv::TdxPckCa::PlatformCa,
+        Some(OTHER_PIID),
+        &quote_sha256(),
+        kv::TdxCollateralVerifier::IntelDcap,
+    )
+    .expect("syntactically valid but nonallowlisted current PIID");
+    let piid_error = match_identity(&signed, Some(&wrong_current_piid))
+        .expect_err("the actual current PIID must be allowlisted");
+    assert!(
+        piid_error
+            .to_string()
+            .contains("no match in active allowlist")
+    );
+
+    let wrong_signed_list = record(identity(
+        "required",
+        "platform-ca",
+        json!([active(OTHER_PIID)]),
+        json!([]),
+    ));
+    let list_error = match_identity(&wrong_signed_list, Some(&verified_platform()))
+        .expect_err("the actual current PIID must appear in this signed list");
+    assert!(
+        list_error
+            .to_string()
+            .contains("no match in active allowlist")
+    );
+}
+
+#[test]
+fn optional_policy_is_rejected_for_a_production_active_record() {
     let record = record(identity("optional", "processor-ca", json!([]), json!([])));
     let collateral = kv::VerifiedTdxCollateral::from_verified_intel_pck(
         kv::TdxPckCa::ProcessorCa,
@@ -161,9 +216,12 @@ fn optional_policy_is_unavailable_for_a_verified_processor_ca_without_piid() {
     )
     .expect("Processor CA legitimately has no PIID");
 
-    let matched = match_identity(&record, Some(&collateral))
-        .expect("optional Processor CA absence is not an identity pass");
-    assert_eq!(matched, kv::TdxIdentityMatch::Unavailable);
+    let error = match_identity(&record, Some(&collateral))
+        .expect_err("Optional and Processor CA absence are only a negative test class");
+    assert!(
+        error.to_string().contains("policy must be required"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -275,7 +333,7 @@ fn machine_custody_is_separate_and_nonempty() {
 }
 
 #[test]
-fn signed_identity_schema_and_capture_must_be_valid_and_match_collateral() {
+fn signed_identity_schema_capture_and_pck_ca_must_be_valid() {
     let mut cases: Vec<(&str, Value)> = Vec::new();
     let mut wrong_schema = identity("required", "platform-ca", json!([active(PIID)]), json!([]));
     wrong_schema["schema"] = json!("kubetee.tdx-instance-identities/0");
@@ -285,11 +343,6 @@ fn signed_identity_schema_and_capture_must_be_valid_and_match_collateral() {
         ("source", json!("host-label")),
         ("pck_ca", json!("processor-ca")),
         ("quote_sha256", json!("sha256:not-a-digest")),
-        (
-            "quote_sha256",
-            json!("sha256:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"),
-        ),
-        ("verifier", json!("intel-trust-authority")),
     ] {
         let mut malformed = identity("required", "platform-ca", json!([active(PIID)]), json!([]));
         malformed["capture"][field] = value;
@@ -305,7 +358,7 @@ fn signed_identity_schema_and_capture_must_be_valid_and_match_collateral() {
     }
     assert!(
         accepted.is_empty(),
-        "invalid or unrelated capture metadata must not match: {accepted:?}"
+        "invalid capture provenance or mismatched current PCK CA must not match: {accepted:?}"
     );
 }
 
@@ -324,7 +377,7 @@ fn piid_present_rejects_a_missing_empty_or_null_active_allowlist() {
 }
 
 #[test]
-fn required_processor_absence_and_optional_absent_collateral_fail_closed() {
+fn processor_absence_and_required_identity_without_collateral_fail_closed() {
     let required = record(identity("required", "processor-ca", json!([]), json!([])));
     let processor = kv::VerifiedTdxCollateral::from_verified_intel_pck(
         kv::TdxPckCa::ProcessorCa,
@@ -335,9 +388,14 @@ fn required_processor_absence_and_optional_absent_collateral_fail_closed() {
     .expect("synthetic verified Processor CA metadata");
     assert!(match_identity(&required, Some(&processor)).is_err());
 
-    let optional = record(identity("optional", "processor-ca", json!([]), json!([])));
-    let error = match_identity(&optional, None)
-        .expect_err("without collateral the Processor CA premise is unverified");
+    let required = record(identity(
+        "required",
+        "platform-ca",
+        json!([active(PIID)]),
+        json!([]),
+    ));
+    let error = match_identity(&required, None)
+        .expect_err("production v2 cannot waive current verified collateral");
     assert!(error.to_string().contains("verified Intel PCK collateral"));
 }
 
@@ -395,9 +453,9 @@ fn malformed_or_extended_identity_shapes_never_downgrade_to_legacy_unpinned() {
 }
 
 #[test]
-fn optional_processor_ca_with_nonempty_active_is_malformed_not_unavailable() {
+fn processor_ca_capture_is_rejected_even_with_nonempty_active() {
     let record = record(identity(
-        "optional",
+        "required",
         "processor-ca",
         json!([active(PIID)]),
         json!([]),
@@ -410,16 +468,19 @@ fn optional_processor_ca_with_nonempty_active_is_malformed_not_unavailable() {
     )
     .expect("synthetic Processor CA metadata");
     let error = match_identity(&record, Some(&processor))
-        .expect_err("Processor CA metadata with a PIID allowlist is malformed");
-    assert!(error.to_string().contains("Processor CA"), "{error}");
+        .expect_err("Processor CA cannot satisfy the mandatory Platform CA PIID policy");
+    assert!(error.to_string().contains("platform-ca"), "{error}");
 }
 
 #[test]
-fn optional_platform_ca_requires_nonempty_active() {
+fn optional_platform_ca_policy_is_rejected_before_piid_absence() {
     let record = record(identity("optional", "platform-ca", json!([]), json!([])));
     let error = match_identity(&record, Some(&verified_platform()))
-        .expect_err("optional Platform CA still requires a PIID allowlist");
-    assert!(error.to_string().contains("Platform CA"), "{error}");
+        .expect_err("production active policy is required, never optional");
+    assert!(
+        error.to_string().contains("policy must be required"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -50,7 +50,7 @@ fn tls_leaf() -> Vec<u8> {
 }
 
 #[test]
-fn real_v2_final_gateway_verifies_with_amd_snp_and_tls_possession() {
+fn real_legacy_snp_reference_is_rejected_for_its_missing_identity_mandate() {
     let raw: serde_json::Value = serde_json::from_str(EVIDENCE).expect("live bundle parses");
     let env = kv::parse_envelope(EVIDENCE).expect("v2 envelope parses");
     let reference: serde_json::Value = serde_json::from_str(REFERENCE).expect("reference");
@@ -63,10 +63,17 @@ fn real_v2_final_gateway_verifies_with_amd_snp_and_tls_possession() {
         expected_profile: "tag:github.com,2024:confidential-containers/Trustee",
     };
     let verdict = kv::verify(&input(&raw, &env, &leaf, &reference, Some(&ear_policy)));
-    assert!(verdict.pass, "live final v2 evidence: {}", verdict.report());
     let report = verdict.report();
-    assert!(report.contains("PASS deployment-config"));
-    assert!(report.contains("PASS key-possession"));
+    assert!(
+        !verdict.pass
+            && report.contains("PASS amd-chain")
+            && report.contains("PASS trustee-ear")
+            && report.contains("PASS deployment-config")
+            && report.contains("PASS key-possession")
+            && report.contains("PASS reference-signature")
+            && report.contains("FAIL snp-machine-identity"),
+        "the frozen hardware/EAR evidence remains independently verified while the legacy identity-neutral verdict is rejected:\n{report}"
+    );
 }
 
 #[test]
