@@ -51,8 +51,11 @@ fn verify_with_registry(
     min_revision: Option<u64>,
 ) -> kv::Verdict {
     let env = envelope();
-    let raw: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
+    let mut raw: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
+    // This suite exercises only registry history; make optional EAR absence explicit.
+    raw.as_object_mut().unwrap().remove("appraisal");
     kv::verify(&kv::VerifyInput {
+        ear_policy: None,
         raw: &raw,
         envelope: &env,
         ark_pem: None,

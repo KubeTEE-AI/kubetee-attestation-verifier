@@ -46,9 +46,45 @@ enum Cmd {
         /// below it — closes the stale-pre-revocation-registry hole.
         #[arg(long)]
         min_revision: Option<u64>,
-        /// Pinned measurements signing key (base64url, 32 bytes). Omit to skip sig check.
-        #[arg(long)]
+        /// Pinned measurements signing key (base64url, 32 bytes:
+        /// `tee-measurements-signing-key-2026.json` `public_key.x`). Verifying
+        /// the reference's Ed25519 signature against this pinned key is what
+        /// makes the `attestation.machine_identity` block
+        /// tamper-evident. Omitting the flag FAILS CLOSED: the reference
+        /// signature is verified against the built-in pinned key
+        /// (`registry::DEFAULT_SIGNING_KEY_B64URL`, the `public_key.x` of
+        /// `tee-measurements-signing-key-2026.json`) — never skipped. Only the
+        /// explicit `--no-reference-signature` opt-out runs unpinned (legacy
+        /// debugging), and even there a reference carrying
+        /// `attestation.machine_identity` / `attestation.machine_custody`
+        /// still fails closed (unauthenticated identity expectation — never an
+        /// identity PASS). Conflicts with `--no-reference-signature`.
+        #[arg(long, conflicts_with = "no_reference_signature")]
         signing_key: Option<String>,
+        /// Legacy debugging only: skip reference signature verification
+        /// entirely (the unpinned mode). The default verifies the reference
+        /// signature against the built-in pinned key, so this flag is the ONLY
+        /// unpinned path; it cannot be combined with `--signing-key`. A
+        /// reference carrying a machine-identity expectation still fails
+        /// closed here (`snp-machine-identity: policy=required identity
+        /// expectation is unauthenticated without a pinned signing key
+        /// (fail-closed)`, or the `machine_custody` both-or-neither FAIL) —
+        /// never an identity PASS from an unauthenticated reference.
+        #[arg(long, conflicts_with = "signing_key")]
+        no_reference_signature: bool,
+        /// Local externally pinned Trustee Attestation Service JWKS JSON.
+        /// Required together with --ear-issuer and --ear-profile when an EAR is present.
+        #[arg(long, requires_all = ["ear_issuer", "ear_profile"])]
+        ear_jwks: Option<PathBuf>,
+        /// Exact expected EAR issuer. Never inferred from the token.
+        #[arg(long, requires_all = ["ear_jwks", "ear_profile"])]
+        ear_issuer: Option<String>,
+        /// Exact expected EAT profile. Never inferred from the token.
+        #[arg(long, requires_all = ["ear_jwks", "ear_issuer"])]
+        ear_profile: Option<String>,
+        /// Deterministic RFC 3339 verification time. Defaults to wall-clock UTC.
+        #[arg(long)]
+        now_iso: Option<String>,
         /// Fetch ARK/ASK/VCEK from AMD KDS (default). `--kds=false` skips it and
         /// uses the envelope's own cert_chain (or --ark/--ask/--vcek).
         #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1)]
@@ -120,6 +156,11 @@ fn main() {
             registry_revision,
             min_revision,
             signing_key,
+            no_reference_signature,
+            ear_jwks,
+            ear_issuer,
+            ear_profile,
+            now_iso,
             kds: use_kds,
             vcek,
             ark,
@@ -179,8 +220,42 @@ fn main() {
             let hist: Vec<&serde_json::Value> =
                 registry_doc.iter().chain(revision_docs.iter()).collect();
             let tls_leaf_der = tls_leaf.as_ref().and_then(read_leaf);
+            let ear_jwks_doc = ear_jwks.map(|path| {
+                let text = read(&path);
+                serde_json::from_str(&text).unwrap_or_else(|e| {
+                    eprintln!("cannot parse EAR JWKS {}: {e}", path.display());
+                    std::process::exit(2);
+                })
+            });
+            let ear_policy = match (&ear_jwks_doc, ear_issuer.as_deref(), ear_profile.as_deref()) {
+                (Some(jwks), Some(expected_issuer), Some(expected_profile)) => {
+                    Some(kv::ear::EarVerificationPolicy {
+                        jwks,
+                        expected_issuer,
+                        expected_profile,
+                    })
+                }
+                (None, None, None) => None,
+                _ => unreachable!("clap requires a complete EAR policy"),
+            };
+
+            // Fail closed: an omitted --signing-key verifies the reference
+            // signature against the built-in pinned key — never skipped. Only
+            // the explicit --no-reference-signature opt-out runs unpinned
+            // (legacy debugging), and identity-carrying references still fail
+            // closed there inside `kv::verify`.
+            let signing_key_b64url = if no_reference_signature {
+                None
+            } else {
+                Some(
+                    signing_key
+                        .as_deref()
+                        .unwrap_or(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
+                )
+            };
 
             let input = kv::VerifyInput {
+                ear_policy: ear_policy.as_ref(),
                 raw: &raw,
                 envelope: &env,
                 ark_pem,
@@ -196,10 +271,8 @@ fn main() {
                 min_revision,
                 tls_leaf_der: tls_leaf_der.as_deref(),
                 tls_domain: &tls_domain,
-                signing_key_b64url: signing_key
-                    .as_deref()
-                    .or(Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL)),
-                now_iso: None,
+                signing_key_b64url,
+                now_iso: now_iso.as_deref(),
             };
             let verdict = kv::verify(&input);
             println!("{}", verdict.report());

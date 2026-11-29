@@ -125,8 +125,12 @@ fn v2_step5_dispatch_requires_key_possession() {
     let key = BootKey::from_seed(0x31);
     let env = v2_envelope(&key, &nonce_hex(0xaa), "ctx", rd(0x31), None);
     let leaf = tls_leaf();
+    let mut raw: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
+    // This dispatch test exercises request possession, not the optional EAR.
+    raw.as_object_mut().unwrap().remove("appraisal");
     let input = kv::VerifyInput {
-        raw: &serde_json::from_str(include_str!("fixtures/live_evidence_v4.json")).unwrap(),
+        ear_policy: None,
+        raw: &raw,
         envelope: &env,
         ark_pem: None,
         ask_pem: None,

@@ -355,12 +355,64 @@ pub fn tdx_regs(evidence: &serde_json::Value) -> std::collections::BTreeMap<Stri
     out
 }
 
-/// Match a live SNP report against the SNP reference document
-/// (`tee-measurements.json`, schema `kubetee.tee-measurements/2`):
-///   * `snp.launch_measurement.sha384` (hex) == report `measurement`.
-///   * `snp.host_data.sha384_uncompressed_initdata_toml_prefix32` == report `host_data`.
-///   * `snp.report_version` == report `version`.
-pub fn match_snp_reference(
+pub const SNP_MACHINE_IDENTITY_SCHEMA: &str = "kubetee.snp-instance-identities/1";
+pub const SNP_CHIP_ID_TYPE: &str = "amd-sev-snp-chip-id";
+pub const SNP_IDENTITY_CAPTURE_SOURCE: &str = "authenticated-snp-attestation-report";
+
+/// Versioned optional SNP machine-identity pin (`kubetee.snp-instance-identities/1`,
+/// documented in `kubetee-subnet/docs/ATTESTATION-SPEC-v1.md` §5). Custody is a
+/// separate provenance object and never supplies the cryptographic CHIP_ID.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnpMachineIdentity {
+    pub schema: String,
+    pub policy: String,
+    pub active: Vec<SnpActiveIdentity>,
+    pub revoked: Vec<SnpRevokedIdentity>,
+    pub capture: SnpIdentityCapture,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnpActiveIdentity {
+    #[serde(rename = "type")]
+    pub identity_type: String,
+    pub chip_id: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnpRevokedIdentity {
+    #[serde(rename = "type")]
+    pub identity_type: String,
+    pub chip_id: String,
+    pub revoked_at: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnpIdentityCapture {
+    pub captured_at: String,
+    pub source: String,
+    pub report_sha256: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnpMachineCustody {
+    pub custodian: String,
+    pub inventory_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnpIdentityMatch {
+    Unpinned,
+    Pinned { chip_id: String },
+}
+
+/// Match the launch measurements independently of the optional identity pin.
+pub(crate) fn match_snp_measurements(
     report: &SnpReport,
     reference: &serde_json::Value,
 ) -> Result<(), RegistryError> {
@@ -409,6 +461,179 @@ pub fn match_snp_reference(
         )));
     }
     Ok(())
+}
+
+fn identity_error(message: impl Into<String>) -> RegistryError {
+    RegistryError::Rejected(format!("snp-machine-identity: {}", message.into()))
+}
+
+fn custody_error(message: impl Into<String>) -> RegistryError {
+    RegistryError::Rejected(format!("snp-machine-custody: {}", message.into()))
+}
+
+/// Strict lowercase-hex validation shared by the identity pin fields
+/// (`chip_id` 128 hex chars / 64 bytes, `capture.report_sha256` 64 hex chars /
+/// 32 bytes). Uppercase hex is rejected, never normalized.
+fn is_lowercase_hex(value: &str, hex_chars: usize) -> bool {
+    value.len() == hex_chars
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_chip_id(chip_id: &str, collection: &str) -> Result<(), RegistryError> {
+    if !is_lowercase_hex(chip_id, 128) {
+        return Err(identity_error(format!(
+            "{collection} chip_id must be 128 lowercase hex characters (64 bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_identity_type(identity_type: &str, collection: &str) -> Result<(), RegistryError> {
+    if identity_type != SNP_CHIP_ID_TYPE {
+        return Err(identity_error(format!(
+            "{collection} type must be {SNP_CHIP_ID_TYPE}: {identity_type}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_identity_metadata(
+    identity: &SnpMachineIdentity,
+    custody: &SnpMachineCustody,
+) -> Result<(), RegistryError> {
+    if identity.schema != SNP_MACHINE_IDENTITY_SCHEMA {
+        return Err(identity_error(format!(
+            "schema mismatch: {}",
+            identity.schema
+        )));
+    }
+    if identity.policy != "required" {
+        return Err(identity_error(format!(
+            "policy must be required: {}",
+            identity.policy
+        )));
+    }
+    if identity.active.is_empty() {
+        return Err(identity_error("has no active entries"));
+    }
+    for entry in &identity.active {
+        validate_identity_type(&entry.identity_type, "active")?;
+        validate_chip_id(&entry.chip_id, "active")?;
+    }
+    for entry in &identity.revoked {
+        validate_identity_type(&entry.identity_type, "revoked")?;
+        validate_chip_id(&entry.chip_id, "revoked")?;
+        if entry.revoked_at.trim().is_empty() {
+            return Err(identity_error("revoked_at must be nonempty"));
+        }
+        if entry.reason.trim().is_empty() {
+            return Err(identity_error("reason must be nonempty"));
+        }
+    }
+    if identity.capture.captured_at.trim().is_empty() {
+        return Err(identity_error("capture.captured_at must be nonempty"));
+    }
+    if identity.capture.source != SNP_IDENTITY_CAPTURE_SOURCE {
+        return Err(identity_error(format!(
+            "capture.source must name an authenticated report: {}",
+            identity.capture.source
+        )));
+    }
+    let digest = identity
+        .capture
+        .report_sha256
+        .strip_prefix("sha256:")
+        .unwrap_or("");
+    if !is_lowercase_hex(digest, 64) {
+        return Err(identity_error(
+            "capture.report_sha256 must be sha256 plus 64 lowercase hex characters",
+        ));
+    }
+    if custody.custodian.trim().is_empty() {
+        return Err(custody_error("custodian must be nonempty"));
+    }
+    if custody.inventory_ref.trim().is_empty() {
+        return Err(custody_error("inventory_ref must be nonempty"));
+    }
+    Ok(())
+}
+
+/// Match an authenticated report against the optional machine-identity pin.
+/// The two legacy-absent fields are explicitly unpinned; present identity and
+/// custody are coupled and fully validated before any CHIP_ID comparison.
+///
+/// Callers must authenticate BOTH inputs before invoking this: the report via
+/// the AMD chain + report signature, and the reference document via its
+/// Ed25519 signature against an externally pinned key. This function cannot
+/// tell whether its `reference` argument was authenticated (see `verify()` in
+/// `lib.rs`, which gates on both).
+pub fn match_snp_machine_identity(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<SnpIdentityMatch, RegistryError> {
+    let attestation = reference
+        .get("attestation")
+        .and_then(serde_json::Value::as_object);
+    let identity_value = attestation.and_then(|value| value.get("machine_identity"));
+    let custody_value = attestation.and_then(|value| value.get("machine_custody"));
+    let (Some(identity_value), Some(custody_value)) = (identity_value, custody_value) else {
+        if identity_value.is_none() && custody_value.is_none() {
+            return Ok(SnpIdentityMatch::Unpinned);
+        }
+        return Err(custody_error(
+            "and machine_identity must either both be present or both be absent",
+        ));
+    };
+    let identity: SnpMachineIdentity = serde_json::from_value(identity_value.clone())
+        .map_err(|error| identity_error(format!("malformed: {error}")))?;
+    let custody: SnpMachineCustody = serde_json::from_value(custody_value.clone())
+        .map_err(|error| custody_error(format!("malformed: {error}")))?;
+    validate_identity_metadata(&identity, &custody)?;
+
+    let got_chip_id = hex::encode(report.chip_id);
+    if identity
+        .revoked
+        .iter()
+        .any(|entry| entry.chip_id == got_chip_id)
+    {
+        return Err(identity_error(format!(
+            "revoked CHIP_ID presented: {got_chip_id}"
+        )));
+    }
+    if identity
+        .active
+        .iter()
+        .any(|entry| entry.chip_id == got_chip_id)
+    {
+        Ok(SnpIdentityMatch::Pinned {
+            chip_id: got_chip_id,
+        })
+    } else {
+        Err(identity_error(format!(
+            "chip_id no match in active allowlist: {got_chip_id}"
+        )))
+    }
+}
+
+/// Match measurements and return whether the machine identity was pinned.
+pub fn match_snp_reference_with_identity(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<SnpIdentityMatch, RegistryError> {
+    match_snp_measurements(report, reference)?;
+    match_snp_machine_identity(report, reference)
+}
+
+/// Match a live SNP report against its measurements and optional identity.
+/// Callers must authenticate the AMD report before invoking this composite
+/// check; absence of `attestation.machine_identity` is explicitly unpinned.
+pub fn match_snp_reference(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<(), RegistryError> {
+    match_snp_reference_with_identity(report, reference).map(|_| ())
 }
 
 // ---------------------------------------------------------------------------

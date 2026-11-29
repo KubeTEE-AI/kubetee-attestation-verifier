@@ -24,11 +24,19 @@
 //!      P-256/SHA-256 signature over the quote-bound `report_data` verifies
 //!      under the **per-boot in-guest generated** key the v2 statement
 //!      commits (zero-operator trust).
+//!   6. **Machine identity (AMD `CHIP_ID`)** — an optional, versioned
+//!      (`kubetee.snp-instance-identities/1`) allowlist in the signed
+//!      reference document. Evaluated only after BOTH the AMD report and the
+//!      reference signature are authenticated; fail-closed for every
+//!      malformed/missing/inactive/mismatched/tampered pin. A reference
+//!      without the block is explicitly UNPINNED (legacy behavior preserved
+//!      only when the policy is absent).
 //!
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass.
 
 pub mod binding;
+pub mod ear;
 pub mod envelope;
 pub mod kds;
 pub mod registry;
@@ -40,12 +48,15 @@ pub use binding::{
     report_data_statement_v2, report_data_v2, verify_binding, verify_key_possession,
     verify_spki_pin,
 };
+pub use ear::EarVerificationPolicy;
 pub use envelope::{CertEntry, Envelope, KeyPossession, ParseError, SnpReport, parse_envelope};
 pub use registry::{
-    DeploymentConfigSurface, GENESIS_PREVIOUS, Record, RegistryError, TRANSITION_TAG, content_hash,
-    match_any_active_record, match_snp_reference, registry_records, tdx_evidence_node, tdx_regs,
-    transition_hash, verify_chain_links, verify_deployment_config, verify_history,
-    verify_registry_signature,
+    DeploymentConfigSurface, GENESIS_PREVIOUS, Record, RegistryError, SNP_MACHINE_IDENTITY_SCHEMA,
+    SnpActiveIdentity, SnpIdentityCapture, SnpIdentityMatch, SnpMachineCustody, SnpMachineIdentity,
+    SnpRevokedIdentity, TRANSITION_TAG, content_hash, match_any_active_record,
+    match_snp_machine_identity, match_snp_reference, match_snp_reference_with_identity,
+    registry_records, tdx_evidence_node, tdx_regs, transition_hash, verify_chain_links,
+    verify_deployment_config, verify_history, verify_registry_signature,
 };
 pub use snp::{
     SnpError, build_chain, chain_from_envelope, kds_product, verify_chain, verify_report_signature,
@@ -66,6 +77,9 @@ impl Verdict {
 }
 
 pub struct VerifyInput<'a> {
+    /// Optional externally pinned Attestation Service EAR verification policy.
+    /// Required whenever raw.appraisal.ear_token is present.
+    pub ear_policy: Option<&'a ear::EarVerificationPolicy<'a>>,
     /// Exact, full evidence bundle, not a compact inline header envelope.
     pub raw: &'a serde_json::Value,
     pub envelope: &'a Envelope,
@@ -96,6 +110,16 @@ pub struct VerifyInput<'a> {
     pub tls_leaf_der: Option<&'a [u8]>,
     pub tls_domain: &'a str,
     /// `kubetee.tee-measurements-signing-key-2026.json` `public_key.x`.
+    /// Reference signature verification is what makes the identity block
+    /// tamper-evident. REQUIRED whenever the reference carries a
+    /// machine-identity expectation:
+    /// a policy=required pin is fail-closed against an unauthenticated
+    /// reference, so an absent key is a FAIL (never an unchecked PASS) there.
+    /// Legacy references (neither `attestation.machine_identity` nor
+    /// `attestation.machine_custody`) keep their historical behavior (no
+    /// signature check, explicitly UNPINNED); a reference carrying
+    /// `machine_custody` without a non-null `machine_identity` also fails
+    /// closed (both-or-neither/malformed, never an unchecked PASS).
     pub signing_key_b64url: Option<&'a str>,
     /// The `now` used for record expiry (defaults to wall-clock UTC).
     pub now_iso: Option<&'a str>,
@@ -130,9 +154,29 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         (Some(a), Some(s), Some(v)) => snp::verify_snp(&input.envelope.snp, a, s, v),
         _ => snp::verify_snp_from_chain(&input.envelope.snp, &input.envelope.cert_chain),
     };
+    let snp_verified = snp_result.is_ok();
     match snp_result {
         Ok(()) => lines.push("PASS amd-chain ark->ask->vcek + report-signature".to_string()),
         Err(e) => fail(&mut lines, format!("amd-chain: {e}")),
+    }
+
+    // Optional boot EAR: absence changes nothing; presence requires an
+    // externally pinned AS policy. Never use the token to waive a failed AMD
+    // report, request binding, registry, or request-possession check.
+    if snp_verified {
+        match ear::verify_optional(input.raw, &input.envelope.snp, input.ear_policy, input.now_iso) {
+            Ok(ear::EarOutcome::Absent) => {
+                lines.push("SKIP trustee-ear optional appraisal absent".to_string())
+            }
+            Ok(ear::EarOutcome::Verified { submodules }) => lines.push(format!(
+                "PASS trustee-ear ES256 pinned-jwks issuer+profile+time+AR4SI submodules={submodules}+SNP-chip-id+launch-measurement"
+            )),
+            Err(e) => fail(&mut lines, format!("trustee-ear: {e}")),
+        }
+    } else if input.raw.pointer("/appraisal/ear_token").is_some() {
+        lines.push("SKIP trustee-ear amd-report-unverified".to_string());
+    } else {
+        lines.push("SKIP trustee-ear optional appraisal absent".to_string());
     }
 
     // (3) Request binding (v2 only — legacy v1 is hard retired, fail-closed).
@@ -156,18 +200,107 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         Err(e) => fail(&mut lines, format!("deployment-config: {e}")),
     }
     if let Some(reference) = input.snp_reference {
-        if let Some(key) = input.signing_key_b64url {
-            match verify_registry_signature(reference, key) {
-                Ok(()) => lines.push("PASS reference-signature ed25519".to_string()),
-                Err(e) => fail(&mut lines, format!("reference-signature: {e}")),
-            }
+        // Authenticate the expectation document BEFORE extracting any machine
+        // identity from it: a policy=required identity pin must come from a
+        // reference whose Ed25519 signature verifies against an externally
+        // pinned key. A tampered or unauthenticated identity block must never
+        // mint an identity PASS (fail-closed).
+        let signature_check = input
+            .signing_key_b64url
+            .map(|key| verify_registry_signature(reference, key));
+        match &signature_check {
+            Some(Ok(())) => lines.push("PASS reference-signature ed25519".to_string()),
+            Some(Err(e)) => fail(&mut lines, format!("reference-signature: {e}")),
+            None => {}
         }
-        match match_snp_reference(&input.envelope.snp, reference) {
-            Ok(()) => lines.push(
-                "PASS reference-measurement launch_measurement+host_data+report_version"
-                    .to_string(),
-            ),
-            Err(e) => fail(&mut lines, format!("reference-measurement: {e}")),
+        let identity_present = reference.pointer("/attestation/machine_identity").is_some()
+            || reference.pointer("/attestation/machine_custody").is_some();
+        let reference_authenticated = matches!(&signature_check, Some(Ok(())));
+        if snp_verified {
+            match registry::match_snp_measurements(&input.envelope.snp, reference) {
+                Ok(()) => {
+                    lines.push(
+                        "PASS reference-measurement launch_measurement+host_data+report_version"
+                            .to_string(),
+                    );
+                    if identity_present && !reference_authenticated {
+                        match &signature_check {
+                            // The FAIL reference-signature line above already
+                            // makes the verdict fail; withhold the identity
+                            // decision rather than deriving it from input an
+                            // attacker can edit.
+                            Some(_) => lines.push(
+                                "SKIP snp-machine-identity reference-unauthenticated".to_string(),
+                            ),
+                            None => {
+                                // The FAIL reason must describe the ACTUAL
+                                // document shape. Identity-expectation wording
+                                // applies only to a non-null `machine_identity`
+                                // object; a custody-only shape is the
+                                // both-or-neither contract violation and a
+                                // present-but-null (or otherwise non-object)
+                                // identity block is malformed. Every arm fails
+                                // closed — never an identity PASS from a
+                                // reference no pinned key authenticated.
+                                let identity_node =
+                                    reference.pointer("/attestation/machine_identity");
+                                match identity_node {
+                                    Some(node) if node.is_object() => fail(
+                                        &mut lines,
+                                        "snp-machine-identity: policy=required identity \
+                                         expectation is unauthenticated without a pinned \
+                                         signing key (fail-closed)"
+                                            .to_string(),
+                                    ),
+                                    Some(_) => fail(
+                                        &mut lines,
+                                        "snp-machine-identity: malformed: machine_identity \
+                                         must be a non-null object (fail-closed)"
+                                            .to_string(),
+                                    ),
+                                    None => fail(
+                                        &mut lines,
+                                        "snp-machine-custody: machine_custody and \
+                                         machine_identity must either both be present or \
+                                         both be absent (fail-closed)"
+                                            .to_string(),
+                                    ),
+                                }
+                            }
+                        }
+                    } else {
+                        match registry::match_snp_machine_identity(&input.envelope.snp, reference) {
+                            Ok(registry::SnpIdentityMatch::Pinned { chip_id }) => lines
+                                .push(format!(
+                                    "PASS snp-machine-identity chip_id allowlisted chip_id={chip_id}"
+                                )),
+                            Ok(registry::SnpIdentityMatch::Unpinned) => lines.push(
+                                "PASS snp-machine-identity UNPINNED legacy reference (chip_id not checked)"
+                                    .to_string(),
+                            ),
+                            Err(e) => fail(&mut lines, format!("{e}")),
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail(&mut lines, format!("reference-measurement: {e}"));
+                    // Same SKIP diagnostic as the amd-report-unverified path:
+                    // the identity decision is withheld (never an identity
+                    // PASS, never a silent omission) when the reference does
+                    // not measure this report.
+                    lines
+                        .push("SKIP snp-machine-identity reference-measurement-failed".to_string());
+                }
+            }
+        } else {
+            match registry::match_snp_measurements(&input.envelope.snp, reference) {
+                Ok(()) => lines.push(
+                    "PASS reference-measurement launch_measurement+host_data+report_version"
+                        .to_string(),
+                ),
+                Err(e) => fail(&mut lines, format!("reference-measurement: {e}")),
+            }
+            lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
         }
     }
     if let Some(registry) = input.registry {

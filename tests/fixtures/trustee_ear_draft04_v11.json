@@ -1,0 +1,142 @@
+{
+  "eat_profile": "tag:github.com,2024:confidential-containers/Trustee",
+  "iat": 1795867716,
+  "exp": 1795868016,
+  "ear_verifier_id": {
+    "developer": "https://confidentialcontainers.org",
+    "build": "attestation-service 0.1.0"
+  },
+  "submods": {
+    "cpu0": {
+      "ear_status": "affirming",
+      "ear_trustworthiness_vector": {
+        "instance-identity": 0,
+        "configuration": 2,
+        "executables": 3,
+        "file-system": 0,
+        "hardware": 2,
+        "runtime-opaque": 0,
+        "storage-opaque": 0,
+        "sourced-data": 0
+      },
+      "ear_appraisal_policy_ids": [
+        "default"
+      ],
+      "ear_attester_claims": {
+        "claims": {
+          "chip_id": "6675475b98dd9dd7d495c3177cbd867aec663ff1f1a0df9333349d54bbcc166f9bd3fd64d195e8ef553f587f6339ce0de26117386b7f23b819fb8de832e37f3f",
+          "measurement": "20f0e183b7844cc835118d804699ab8b6cdab297414d8f54d70331378ff0d7fdd8a7548a0253ba561bec21e13a0dcc67",
+          "platform_smt_enabled": true,
+          "platform_tsme_enabled": false,
+          "policy_abi_major": 0,
+          "policy_abi_minor": 0,
+          "policy_debug_allowed": false,
+          "policy_migrate_ma": false,
+          "policy_single_socket": false,
+          "policy_smt_allowed": true,
+          "reported_tcb_bootloader": 12,
+          "reported_tcb_microcode": 88,
+          "reported_tcb_snp": 28,
+          "reported_tcb_tee": 0
+        },
+        "init_data": "4f422b1d258adde4a9d852a1e4ca0646572b398b49bfb79fbbf9fc4d8bb244dd",
+        "report_data": "e330cc50e77911e57e914e82c7ef61cb7215ba235fc61c9def34f6c00acecc7e4ac290778401e4cad804542b651f8bfe00000000000000000000000000000000",
+        "tee": "snp"
+      },
+      "ear_verifier_claims": {
+        "init_data": {
+          "aa.toml": {
+            "token_configs": {
+              "kbs": {
+                "url": "https://kbs.kubetee.ai"
+              }
+            }
+          },
+          "agent_policy_claims": {
+            "containers": [
+              {
+                "OCI": {
+                  "Annotations": {
+                    "io.kubernetes.cri.container-type": "sandbox"
+                  },
+                  "Process": {
+                    "User": {
+                      "GID": 65535,
+                      "UID": 65535
+                    }
+                  }
+                },
+                "sandbox_pidns": false
+              },
+              {
+                "OCI": {
+                  "Annotations": {
+                    "io.kubernetes.cri.image-name": "docker.io/curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69"
+                  },
+                  "Process": {
+                    "User": {
+                      "AdditionalGids": [
+                        101
+                      ],
+                      "GID": 101,
+                      "UID": 100
+                    }
+                  }
+                },
+                "sandbox_pidns": false
+              },
+              {
+                "OCI": {
+                  "Annotations": {
+                    "io.kubernetes.cri.image-name": "ghcr.io/kubetee-ai/litellm-database:1.110.2-kubetee.11@sha256:85b8aeb7057208036b805eb36f54be12fc23c793cc4939b1e7fb2f6b62b823d1"
+                  },
+                  "Process": {
+                    "User": {
+                      "AdditionalGids": [
+                        0
+                      ],
+                      "GID": 0,
+                      "UID": 0
+                    }
+                  }
+                },
+                "sandbox_pidns": false
+              }
+            ]
+          },
+          "cdh.toml": {
+            "kbc": {
+              "name": "cc_kbc",
+              "url": "https://kbs.kubetee.ai"
+            }
+          },
+          "role": "litellm"
+        },
+        "runtime_data": {
+          "nonce": "dUwaBZ5Hktnwp82sK9jElD7k2znViQyp425ICYKHMiQ=",
+          "tee-pubkey": {
+            "alg": "RS256",
+            "e": "AQAB",
+            "kty": "RSA",
+            "n": "tcrrct_j8wTAd1ehE0cEQvYQ91OF0oBVufRJjcE59I_LyK8xYz1_owO25_035ZgR9XKWd6RVPU5dDEc9ALN_fsu4X9GnNJacnD6Cm24yeFUgv1yja7DtcW9Jk4q1ZEHCSmk3KpFyiK48fEVVDXgAmjCRiek8aHA3IW3XeCy0eBHms8s6Q6FU2knnzfqV72obHdcU1N2fwO8VoXA1btb8QF3jq3du2Z2YzRGZb_HWmCwKbUcH1EAAjma5f4d1w6uL5L4aZu-AVXkH7NTwEwydNu9NKH1HnnN_XdJZC8qZ1rIgGIYmhDMTc6BhSH07Jqko-7xGiCtrN_V96BUnMUhlNQ"
+          }
+        }
+      },
+      "ear.trustee.identifiers": {
+        "validated": {
+          "container_images": [
+            "docker.io/curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69",
+            "ghcr.io/kubetee-ai/litellm-database:1.110.2-kubetee.11@sha256:85b8aeb7057208036b805eb36f54be12fc23c793cc4939b1e7fb2f6b62b823d1"
+          ],
+          "container_uids": [
+            65535,
+            100,
+            0
+          ]
+        }
+      }
+    }
+  },
+  "ear_status": "affirming",
+  "iss": "CoCo-Attestation-Service"
+}

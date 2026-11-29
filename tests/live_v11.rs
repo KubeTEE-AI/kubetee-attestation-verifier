@@ -17,8 +17,10 @@ fn input<'a>(
     env: &'a kv::Envelope,
     leaf: &'a [u8],
     reference: &'a serde_json::Value,
+    ear_policy: Option<&'a kv::ear::EarVerificationPolicy<'a>>,
 ) -> kv::VerifyInput<'a> {
     kv::VerifyInput {
+        ear_policy,
         raw,
         envelope: env,
         ark_pem: Some(ARK),
@@ -31,7 +33,7 @@ fn input<'a>(
         tls_leaf_der: Some(leaf),
         tls_domain: "llm.kubetee.ai",
         signing_key_b64url: Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
-        now_iso: None,
+        now_iso: Some("2026-11-28T12:08:37Z"),
     }
 }
 
@@ -52,7 +54,14 @@ fn real_v2_final_gateway_verifies_with_amd_snp_and_tls_possession() {
     let env = kv::parse_envelope(EVIDENCE).expect("v2 envelope parses");
     let reference: serde_json::Value = serde_json::from_str(REFERENCE).expect("reference");
     let leaf = tls_leaf();
-    let verdict = kv::verify(&input(&raw, &env, &leaf, &reference));
+    let jwks: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/trustee_as_jwks_v11.json")).unwrap();
+    let ear_policy = kv::ear::EarVerificationPolicy {
+        jwks: &jwks,
+        expected_issuer: "CoCo-Attestation-Service",
+        expected_profile: "tag:github.com,2024:confidential-containers/Trustee",
+    };
+    let verdict = kv::verify(&input(&raw, &env, &leaf, &reference, Some(&ear_policy)));
     assert!(verdict.pass, "live final v2 evidence: {}", verdict.report());
     let report = verdict.report();
     assert!(report.contains("PASS deployment-config"));
@@ -61,6 +70,13 @@ fn real_v2_final_gateway_verifies_with_amd_snp_and_tls_possession() {
 
 #[test]
 fn mutations_of_v2_deployment_inputs_do_not_fallback() {
+    let jwks: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/trustee_as_jwks_v11.json")).unwrap();
+    let ear_policy = kv::ear::EarVerificationPolicy {
+        jwks: &jwks,
+        expected_issuer: "CoCo-Attestation-Service",
+        expected_profile: "tag:github.com,2024:confidential-containers/Trustee",
+    };
     for path in [
         "/nonce",
         "/report_data_input",
@@ -87,7 +103,7 @@ fn mutations_of_v2_deployment_inputs_do_not_fallback() {
         };
         let reference: serde_json::Value = serde_json::from_str(REFERENCE).expect("reference");
         let leaf = tls_leaf();
-        let verdict = kv::verify(&input(&raw, &env, &leaf, &reference));
+        let verdict = kv::verify(&input(&raw, &env, &leaf, &reference, Some(&ear_policy)));
         assert!(
             !verdict.pass,
             "tampered {path} must reject: {}",
