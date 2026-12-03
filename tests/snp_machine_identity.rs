@@ -8,6 +8,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use kubetee_attestation_verifier as kv;
 use serde_json::{Value, json};
 
+mod common;
+
 const EVIDENCE: &str = include_str!("fixtures/live_evidence_v11.json");
 const REFERENCE: &str = include_str!("fixtures/reference_v11.json");
 const VCEK: &str = include_str!("fixtures/vcek_v11.pem");
@@ -139,7 +141,8 @@ fn active_only_initial_record_passes_after_amd_verification() {
     let verdict = verify(&reference, &key);
     let report = verdict.report();
     assert!(
-        verdict.pass && report.contains("PASS snp-machine-identity chip_id allowlisted"),
+        common::only_fixed_context_binding_failure(&report)
+            && report.contains("PASS snp-machine-identity chip_id allowlisted"),
         "an authenticated, active allowlisted CHIP_ID with no revocations must pass:\n{report}"
     );
 }
@@ -424,7 +427,7 @@ fn multi_node_allowlist_accepts_the_matching_active_entry() {
     let verdict = verify(&reference, &key);
     let report = verdict.report();
     assert!(
-        verdict.pass && report.contains(&live_chip_id),
+        common::only_fixed_context_binding_failure(&report) && report.contains(&live_chip_id),
         "any active entry may match, and diagnostics must identify the CHIP_ID:\n{report}"
     );
 }
@@ -440,7 +443,8 @@ fn legacy_reference_without_machine_identity_is_explicitly_unpinned() {
     let verdict = verify(&reference, kv::registry::DEFAULT_SIGNING_KEY_B64URL);
     let report = verdict.report();
     assert!(
-        verdict.pass && report.contains("UNPINNED legacy reference"),
+        common::only_fixed_context_binding_failure(&report)
+            && report.contains("UNPINNED legacy reference"),
         "legacy behavior must pass but disclose that CHIP_ID was not pinned:\n{report}"
     );
 }
@@ -606,7 +610,8 @@ fn legacy_reference_stays_unpinned_without_any_signing_key() {
     let verdict = verify_with_optional_key(&reference, None);
     let report = verdict.report();
     assert!(
-        verdict.pass && report.contains("UNPINNED legacy reference"),
+        common::only_fixed_context_binding_failure(&report)
+            && report.contains("UNPINNED legacy reference"),
         "policy-absent legacy behavior must survive the unauthenticated path:\n{report}"
     );
 }

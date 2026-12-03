@@ -15,6 +15,22 @@ pub const TLS_LEAF_B64: &str = include_str!("../fixtures/tls_leaf.der.b64");
 
 pub const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
+/// The genuine v11 capture authenticates the former fixed context. For tests
+/// of its other verification layers, require this exact rejection and no
+/// other failure; never relabel the capture as a current positive fixture.
+pub fn only_fixed_context_binding_failure(report: &str) -> bool {
+    let mut failures = report.lines().filter(|line| line.starts_with("FAIL "));
+    let Some(binding) = failures.next() else {
+        return false;
+    };
+    failures.next().is_none()
+        && binding.starts_with(
+            "FAIL request-binding: binding mismatch: v2 context must be \"llm.kubetee.ai/tls-possession/sha256:",
+        )
+        && binding.ends_with("\", got \"llm.kubetee.ai/tls-possession\"")
+        && report.contains("VERDICT FAIL")
+}
+
 /// The fixture TLS leaf DER (base64 in `tls_leaf.der.b64`).
 pub fn tls_leaf() -> Vec<u8> {
     let b64 = TLS_LEAF_B64
@@ -123,6 +139,20 @@ pub fn v2_bound_envelope(
 ) -> kubetee_attestation_verifier::Envelope {
     let report_data = bound_rd(key, nonce, context);
     v2_envelope(key, nonce, context, report_data, None)
+}
+
+/// A healthy v2 fixture using the required context for the served keyset.
+pub fn v2_keyset_bound_envelope(
+    key: &BootKey,
+    nonce: &str,
+) -> kubetee_attestation_verifier::Envelope {
+    use kubetee_attestation_verifier as kv;
+    let template = kv::parse_envelope(EVIDENCE_V4).expect("fixture parses");
+    let context = format!(
+        "llm.kubetee.ai/tls-possession/{}",
+        kv::keyset_digest(&template.keyset)
+    );
+    v2_bound_envelope(key, nonce, &context)
 }
 
 pub fn nonce_hex(seed: u8) -> String {

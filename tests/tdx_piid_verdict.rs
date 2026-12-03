@@ -10,6 +10,8 @@ use kubetee_attestation_verifier as kv;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256, Sha384};
 
+mod common;
+
 const PIID: &str = "00112233445566778899aabbccddeeff";
 const RAW_QUOTE: &[u8] = b"SYNTHETIC-TDX-RAW-QUOTE-FOR-PIID-REVIEW";
 const OTHER_RAW_QUOTE: &[u8] = b"SYNTHETIC-TDX-OTHER-RAW-QUOTE-FOR-REVIEW";
@@ -224,7 +226,7 @@ fn verify_pins_piid_only_after_signature_and_measurement_checks() {
     let verdict = verify_tdx(&registry, Some(&verified_platform()));
     let report = verdict.report();
     assert!(
-        verdict.pass
+        common::only_fixed_context_binding_failure(&report)
             && report.contains("PASS registry-signature")
             && report.contains("PASS registry-match")
             && report.contains("PASS tdx-machine-identity platform_instance_id allowlisted"),
@@ -314,7 +316,7 @@ fn genuine_signed_latest_registry_still_passes_in_either_history_order() {
         );
         let report = verdict.report();
         assert!(
-            verdict.pass
+            common::only_fixed_context_binding_failure(&report)
                 && report.contains("PASS registry-anti-rollback chain-links revision 2")
                 && report.contains("PASS registry-signature")
                 && report.contains("PASS tdx-machine-identity"),
@@ -422,7 +424,7 @@ fn authenticated_optional_processor_ca_absence_is_explicitly_unavailable() {
     let verdict = verify_tdx(&registry, Some(&collateral));
     let report = verdict.report();
     assert!(
-        verdict.pass
+        common::only_fixed_context_binding_failure(&report)
             && report.contains("UNAVAILABLE tdx-machine-identity")
             && !report.contains("PASS tdx-machine-identity"),
         "optional absence must not be mislabeled as an identity pass:\n{report}"
@@ -457,7 +459,7 @@ fn authenticated_legacy_record_is_explicitly_unpinned_without_collateral() {
     let verdict = verify_tdx(&registry, None);
     let report = verdict.report();
     assert!(
-        verdict.pass
+        common::only_fixed_context_binding_failure(&report)
             && report.contains("UNPINNED tdx-machine-identity legacy registry record")
             && !report.contains("PASS tdx-machine-identity"),
         "legacy identity absence is disclosed, not an allowlist pass:\n{report}"

@@ -1,9 +1,12 @@
-//! Final deployed `kubetee.attestation.v2` gateway fixture (2026-11-28).
-//! Real AMD report + VCEK from AMD KDS + live TLS leaf + signed reference v8.
-//! Captured before the reference publication; no secrets or credentials.
+//! Deployed `kubetee.attestation.v2` gateway capture (2026-11-28).
+//! Real AMD report + VCEK from AMD KDS + TLS leaf + signed reference v8.
+//! Its authentic fixed context predates the keyset-bound context requirement;
+//! preserve the signed capture unchanged and require its binding rejection.
 
 use base64::Engine as _;
 use kubetee_attestation_verifier as kv;
+
+mod common;
 
 const EVIDENCE: &str = include_str!("fixtures/live_evidence_v11.json");
 const REFERENCE: &str = include_str!("fixtures/reference_v11.json");
@@ -50,7 +53,7 @@ fn tls_leaf() -> Vec<u8> {
 }
 
 #[test]
-fn real_v2_final_gateway_verifies_with_amd_snp_and_tls_possession() {
+fn genuine_v2_capture_rejects_fixed_context_without_weakening_other_checks() {
     let raw: serde_json::Value = serde_json::from_str(EVIDENCE).expect("live bundle parses");
     let env = kv::parse_envelope(EVIDENCE).expect("v2 envelope parses");
     let reference: serde_json::Value = serde_json::from_str(REFERENCE).expect("reference");
@@ -63,9 +66,16 @@ fn real_v2_final_gateway_verifies_with_amd_snp_and_tls_possession() {
         expected_profile: "tag:github.com,2024:confidential-containers/Trustee",
     };
     let verdict = kv::verify(&input(&raw, &env, &leaf, &reference, Some(&ear_policy)));
-    assert!(verdict.pass, "live final v2 evidence: {}", verdict.report());
     let report = verdict.report();
+    assert!(
+        common::only_fixed_context_binding_failure(&report),
+        "the genuine capture must fail only its retired fixed context:\n{report}"
+    );
+    assert!(report.contains("PASS amd-chain"));
+    assert!(report.contains("PASS trustee-ear"));
     assert!(report.contains("PASS deployment-config"));
+    assert!(report.contains("PASS reference-signature"));
+    assert!(report.contains("PASS reference-measurement"));
     assert!(report.contains("PASS key-possession"));
 }
 
@@ -78,11 +88,18 @@ fn mutations_of_v2_deployment_inputs_do_not_fallback() {
         expected_issuer: "CoCo-Attestation-Service",
         expected_profile: "tag:github.com,2024:confidential-containers/Trustee",
     };
-    for path in [
-        "/nonce",
-        "/report_data_input",
-        "/evidence/vm_config/initdata_toml",
-        "/key_possession/signature_b64",
+    // The genuine capture's retired context returns before nonce comparison;
+    // the healthy keyset-bound nonce control covers that gate separately.
+    for (path, expected_failure) in [
+        (
+            "/report_data_input",
+            "FAIL protocol-label report_data_input",
+        ),
+        (
+            "/evidence/vm_config/initdata_toml",
+            "FAIL deployment-config:",
+        ),
+        ("/key_possession/signature_b64", "FAIL key-possession:"),
     ] {
         let mut raw: serde_json::Value = serde_json::from_str(EVIDENCE).unwrap();
         let node = raw
@@ -98,17 +115,36 @@ fn mutations_of_v2_deployment_inputs_do_not_fallback() {
             _ => panic!("expected a string at {path}"),
         };
         let parsed = serde_json::to_string(&raw).unwrap();
-        let env = match kv::parse_envelope(&parsed) {
-            Ok(env) => env,
-            Err(_) => continue, // fail-closed at parse is already a valid rejection
-        };
+        let env = kv::parse_envelope(&parsed).unwrap_or_else(|error| {
+            panic!("tampered {path} must parse for gate-specific verification: {error:?}")
+        });
         let reference: serde_json::Value = serde_json::from_str(REFERENCE).expect("reference");
         let leaf = tls_leaf();
         let verdict = kv::verify(&input(&raw, &env, &leaf, &reference, Some(&ear_policy)));
+        let report = verdict.report();
+        let failures: Vec<_> = report
+            .lines()
+            .filter(|line| line.starts_with("FAIL "))
+            .collect();
+        assert_eq!(
+            failures.len(),
+            2,
+            "tampered {path} must add only its named failure to the retired context:\n{report}"
+        );
         assert!(
-            !verdict.pass,
-            "tampered {path} must reject: {}",
-            verdict.report()
+            failures
+                .iter()
+                .any(|line| line.starts_with(expected_failure)),
+            "tampered {path} must reach {expected_failure}, not merely fail the retired context:\n{report}"
+        );
+        let without_mutation_failure = report
+            .lines()
+            .filter(|line| !line.starts_with(expected_failure))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            common::only_fixed_context_binding_failure(&without_mutation_failure),
+            "the only other failure for tampered {path} must be the retired fixed context:\n{report}"
         );
     }
 }

@@ -10,6 +10,8 @@ use kubetee_attestation_verifier as kv;
 use serde_json::Value;
 use std::process::Command;
 
+mod common;
+
 const ISSUER: &str = "CoCo-Attestation-Service";
 const PROFILE: &str = "tag:github.com,2024:confidential-containers/Trustee";
 const NOW: &str = "2026-11-28T12:08:37Z";
@@ -154,9 +156,11 @@ fn signed_reference_verifies_under_the_built_in_default_key() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        output.status.success() && stdout.contains("PASS reference-signature ed25519"),
-        "the built-in default key is the pinned production key: the signed fixture \
-         must verify under it\nstdout: {stdout}\nstderr: {stderr}"
+        output.status.code() == Some(1)
+            && common::only_fixed_context_binding_failure(&stdout)
+            && stdout.contains("PASS reference-signature ed25519"),
+        "the built-in default key must pass the reference signature; the genuine \
+         fixture's only failure is its old fixed context\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
 
@@ -190,9 +194,12 @@ fn explicit_no_reference_signature_is_the_only_unpinned_mode() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        output.status.success() && stdout.contains("UNPINNED legacy reference"),
+        output.status.code() == Some(1)
+            && common::only_fixed_context_binding_failure(&stdout)
+            && stdout.contains("UNPINNED legacy reference"),
         "--no-reference-signature preserves the legacy unpinned behavior for \
-         identity-less references\nstdout: {stdout}\nstderr: {stderr}"
+         identity-less references; only the old fixed context fails\n\
+         stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
         !stdout.contains("reference-signature"),

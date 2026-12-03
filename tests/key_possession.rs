@@ -123,7 +123,7 @@ fn v2_possession_bad_signature_encoding_rejects() {
 #[test]
 fn v2_step5_dispatch_requires_key_possession() {
     let key = BootKey::from_seed(0x31);
-    let env = v2_envelope(&key, &nonce_hex(0xaa), "ctx", rd(0x31), None);
+    let env = v2_keyset_bound_envelope(&key, &nonce_hex(0xaa));
     let leaf = tls_leaf();
     let mut raw: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
     // This dispatch test exercises request possession, not the optional EAR.

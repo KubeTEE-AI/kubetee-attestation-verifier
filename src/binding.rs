@@ -56,6 +56,17 @@ pub fn keyset_digest(keyset: &Keyset) -> String {
     format!("sha256:{}", sha256_hex(jcs(&keyset.raw).as_bytes()))
 }
 
+/// Require exactly `sha256:` plus 64 lowercase hexadecimal characters.
+pub(crate) fn is_canonical_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The `key_possession.input` the v2 proof must name.
 pub const POSSESSION_INPUT: &str = "quote_report_data";
 /// The `key_possession.alg` the v2 proof must name (ECDSA P-256 / SHA-256).
@@ -131,10 +142,7 @@ pub fn report_data_statement_v2(
     pkix_pubkey_b64url: &str,
     context: &str,
 ) -> Result<String, BindingError> {
-    if !keyset_digest.starts_with("sha256:")
-        || keyset_digest.len() != 7 + 64
-        || !keyset_digest[7..].chars().all(|c| c.is_ascii_hexdigit())
-    {
+    if !is_canonical_sha256_digest(keyset_digest) {
         return Err(BindingError::Mismatch(format!(
             "malformed keyset_digest: {keyset_digest:?}"
         )));
@@ -242,6 +250,12 @@ fn verify_binding_v2_inner(
         .get("context")
         .and_then(|x| x.as_str())
         .ok_or_else(|| BindingError::Mismatch("v2 statement missing context".to_string()))?;
+    let expected_context = format!("llm.kubetee.ai/tls-possession/{computed_digest}");
+    if context != expected_context {
+        return Err(BindingError::Mismatch(format!(
+            "v2 context must be {expected_context:?}, got {context:?}"
+        )));
+    }
     let stmt_nonce = v
         .get("nonce")
         .and_then(|x| x.as_str())

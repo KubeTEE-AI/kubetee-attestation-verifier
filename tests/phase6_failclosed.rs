@@ -97,7 +97,7 @@ fn v2_zero_length_inputs_reject() {
 #[test]
 fn unknown_binding_version_rejects() {
     let key = common::BootKey::from_seed(0x61);
-    let mut env = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let mut env = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
     env.bindings.version = "kubetee.attestation.v3".to_string();
     assert!(
         kv::verify_binding(&env).is_err(),
@@ -126,13 +126,13 @@ mod common;
 #[test]
 fn fixture_missing_expectation_accepts() {
     let key = common::BootKey::from_seed(0x62);
-    let mut env = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let mut env = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
     env.bindings.keyset_digest = String::new();
     assert!(
         kv::verify_binding(&env).is_err(),
         "empty keyset_digest expectation must FAIL"
     );
-    let mut env2 = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let mut env2 = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
     env2.bindings.report_data_statement = String::new();
     assert!(
         kv::verify_binding(&env2).is_err(),
@@ -145,7 +145,7 @@ fn fixture_missing_expectation_accepts() {
 #[test]
 fn fixture_zero_length_bypass() {
     let key = common::BootKey::from_seed(0x63);
-    let mut env = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let mut env = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
     env.quote_report_data = Some([0u8; 64]);
     assert!(
         kv::verify_binding(&env).is_err(),

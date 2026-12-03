@@ -19,7 +19,8 @@
 //!      be exactly the `pkix_pubkey_b64url` committed by the served
 //!      `report_data_statement`, the statement's `keyset_digest` must equal
 //!      the caller's independently pinned `expected_keyset_digest` exactly,
-//!      the statement must re-derive byte-exact (JCS), and
+//!      the context must name that same digest, the statement must re-derive
+//!      byte-exact (JCS), and
 //!      `SHA-384(tag ‖ framed(pkix) ‖ framed(nonce) ‖
 //!      framed(context)) ‖ 16 zeros` must reproduce the quote `report_data`.
 //!
@@ -84,14 +85,17 @@ fn nonce_bytes(nonce_hex: &str) -> Result<[u8; 32], BindingError> {
 ///   2. The statement's `nonce` normalizes to `nonce_hex`.
 ///   3. The statement re-derives byte-exact from its own fields (JCS,
 ///      anti-downgrade — same rule as `binding::verify_binding`).
-///   4. The statement's `keyset_digest` equals the caller-supplied
-///      `expected_keyset_digest` EXACTLY (a canonically re-serialized
-///      statement with a substituted well-formed digest passes steps 1–3 and
-///      5–6 on its own — only an independently pinned digest closes that).
-///   5. The statement's `pkix_pubkey_b64url` decodes to EXACTLY the EA leaf
+///   4. The caller's pin must itself be canonical `sha256:<64 lowercase hex>`,
+///      with the statement's `keyset_digest` equal to it EXACTLY (a canonically
+///      re-serialized statement with a substituted well-formed digest passes
+///      steps 1–3 and 6–7 on its own — only an independently pinned digest closes that).
+///   5. The statement's `context` is exactly
+///      `llm.kubetee.ai/tls-possession/<expected_keyset_digest>`, derived from
+///      the independently pinned digest rather than trusted statement data.
+///   6. The statement's `pkix_pubkey_b64url` decodes to EXACTLY the EA leaf
 ///      certificate's SPKI DER (the authenticator carries the quote-bound
 ///      per-boot key, not an operator key).
-///   6. `report_data` equals
+///   7. `report_data` equals
 ///      `SHA-384(tag ‖ framed(pkix) ‖ framed(nonce) ‖ framed(context)) ‖
 ///      16 zero bytes` (the existing v2 binding derivation).
 pub fn verify_ea_v2_binding(
@@ -106,6 +110,15 @@ pub fn verify_ea_v2_binding(
             "report_data_statement is empty".to_string(),
         ));
     }
+
+    // The independent pin is itself a protocol-form identifier. Validate it
+    // before deriving a context from it; never case-fold it into an alternative.
+    if !binding::is_canonical_sha256_digest(expected_keyset_digest) {
+        return Err(BindingError::Mismatch(
+            "expected keyset_digest must be canonical sha256:<64 lowercase hex>".to_string(),
+        ));
+    }
+
     let spki = spki_der(leaf_cert_der)?;
 
     let v: Value = serde_json::from_str(report_data_statement)
@@ -151,6 +164,16 @@ pub fn verify_ea_v2_binding(
     if keyset_digest != expected_keyset_digest {
         return Err(BindingError::Mismatch(format!(
             "v2 statement keyset_digest != expected keyset digest: statement {keyset_digest}, expected {expected_keyset_digest}"
+        )));
+    }
+
+    // The context is bound to the caller's independently pinned keyset digest,
+    // exactly as in binding::verify_binding_v2_inner. Deriving otherwise-valid
+    // statement/report_data bytes for an arbitrary context must not authorize it.
+    let expected_context = format!("llm.kubetee.ai/tls-possession/{expected_keyset_digest}");
+    if context != expected_context {
+        return Err(BindingError::Mismatch(format!(
+            "v2 context must be {expected_context:?}, got {context:?}"
         )));
     }
 

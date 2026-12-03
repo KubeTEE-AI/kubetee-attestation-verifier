@@ -107,8 +107,64 @@ fn v4_report_matches_signed_v4_reference() {
 #[test]
 fn v2_binding_verifies() {
     let key = common::BootKey::from_seed(0x51);
-    let env = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let env = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
     kv::verify_binding(&env).expect("v2 binding verifies");
+}
+
+/// Synthetic binding-only fixtures: their report_data and possession proof are
+/// generated together; neither is presented as genuine signed hardware evidence.
+/// Every rejection is compared with the same keyset-bound healthy control.
+fn assert_v2_context_rejected(rejected_context: impl FnOnce(&str) -> String) {
+    let key = common::BootKey::from_seed(0x54);
+    let nonce = common::nonce_hex(0xaa);
+    let seed = common::v2_keyset_bound_envelope(&key, &nonce);
+    let required_context = format!(
+        "llm.kubetee.ai/tls-possession/{}",
+        kv::keyset_digest(&seed.keyset)
+    );
+
+    let healthy = common::v2_bound_envelope(&key, &nonce, &required_context);
+    kv::verify_binding(&healthy).expect("keyset-bound synthetic control verifies");
+
+    let rejected = common::v2_bound_envelope(&key, &nonce, &rejected_context(&required_context));
+    kv::verify_binding(&rejected).expect_err("non-keyset context must be rejected");
+}
+
+#[test]
+fn v2_binding_context_must_name_served_keyset() {
+    assert_v2_context_rejected(|_| "llm.kubetee.ai/tls-possession".to_string());
+}
+
+#[test]
+fn v2_arbitrary_nonempty_context_rejects_with_healthy_control() {
+    assert_v2_context_rejected(|_| "unrelated-but-nonempty".to_string());
+}
+
+#[test]
+fn v2_wrong_length_context_digest_rejects_with_healthy_control() {
+    assert_v2_context_rejected(|required| required[..required.len() - 1].to_string());
+}
+
+#[test]
+fn v2_non_lowercase_context_digest_rejects_with_healthy_control() {
+    assert_v2_context_rejected(|required| {
+        const PREFIX: &str = "llm.kubetee.ai/tls-possession/sha256:";
+        format!("{PREFIX}{}", required[PREFIX.len()..].to_uppercase())
+    });
+}
+
+#[test]
+fn v2_different_keyset_context_rejects_with_healthy_control() {
+    assert_v2_context_rejected(|_| {
+        let mut other_doc: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
+        other_doc["keyset"]["subject"] =
+            serde_json::json!("kubetee.attestation.v2/different-keyset");
+        let other = kv::parse_envelope(&other_doc.to_string()).unwrap();
+        format!(
+            "llm.kubetee.ai/tls-possession/{}",
+            kv::keyset_digest(&other.keyset)
+        )
+    });
 }
 
 mod common;
@@ -157,11 +213,14 @@ fn v4_tampered_report_fails_signature() {
 #[test]
 fn v2_tampered_nonce_fails_binding() {
     let key = common::BootKey::from_seed(0x52);
-    let mut env = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let mut env = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
+    kv::verify_binding(&env).expect("healthy keyset-bound synthetic control verifies");
     env.nonce = "ff".repeat(32);
-    assert!(
-        kv::verify_binding(&env).is_err(),
-        "tampered nonce must FAIL binding"
+    let error = kv::verify_binding(&env).expect_err("tampered nonce must FAIL binding");
+    assert_eq!(
+        error.to_string(),
+        "binding mismatch: v2 statement nonce != envelope nonce",
+        "tampered nonce must fail the statement/envelope nonce comparison"
     );
 }
 
@@ -169,7 +228,7 @@ fn v2_tampered_nonce_fails_binding() {
 #[test]
 fn v2_tampered_keyset_digest_fails_binding() {
     let key = common::BootKey::from_seed(0x53);
-    let mut env = common::v2_bound_envelope(&key, &common::nonce_hex(0xaa), "ctx");
+    let mut env = common::v2_keyset_bound_envelope(&key, &common::nonce_hex(0xaa));
     env.bindings.keyset_digest = "sha256:".to_string() + &"0".repeat(64);
     assert!(
         kv::verify_binding(&env).is_err(),
