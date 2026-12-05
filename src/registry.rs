@@ -4,9 +4,12 @@
 //!   * `tee-measurements-registry.json` — the multi-record allowlist
 //!     (`records[]`, schema `kubetee.tee-measurements-registry/1`) used for
 //!     TDX backends. Matches ANY active (non-expired) record.
-//!   * `tee-measurements.json` — the single-record SNP reference
-//!     (`snp.launch_measurement.sha384`, `snp.host_data.*`, schema
-//!     `kubetee.tee-measurements/2`).
+//!   * `tee-measurements.json` — the SNP reference (schema
+//!     `kubetee.tee-measurements/2`). Its signed `release_measurements`
+//!     allowlist admits a report whose launch measurement and HOST_DATA
+//!     equal exactly one entry (staging and both rollout generations are
+//!     entries); a document without the list is matched against its single
+//!     current tuple (`snp.launch_measurement.sha384`, `snp.host_data.*`).
 //!
 //! Both are Ed25519-signed over the RFC 8785 (JCS) serialization of the
 //! document **minus its `signature` member** (`canonicalization`:
@@ -536,8 +539,306 @@ pub enum SnpIdentityMatch {
     Pinned { chip_id: String },
 }
 
+/// How a signed SNP reference admitted an authenticated report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnpReleaseMatch {
+    /// The document has no `release_measurements`: the report matches its
+    /// single current tuple (the original contract).
+    Current,
+    /// The report's launch measurement and HOST_DATA equal exactly one entry
+    /// of the signed `release_measurements` allowlist, which names this image.
+    Release { image_ref: String },
+}
+
+const RELEASE_IMAGE_REPOSITORY: &str = "ghcr.io/kubetee-ai/litellm-database:";
+const RELEASE_ENTRY_FIELDS: [&str; 5] = [
+    "image_ref",
+    "measurement",
+    "host_data",
+    "measured_at",
+    "pods",
+];
+const RELEASE_DERIVATION_FIELDS: [&str; 8] = [
+    "kind",
+    "staging_host_data",
+    "staging_measured_at",
+    "fleet_repository",
+    "fleet_commit",
+    "initdata_path",
+    "website_run_id",
+    "derived_at",
+];
+const RELEASE_DERIVATION_KIND: &str = "production-initdata-from-staging-measurement";
+const RELEASE_DERIVATION_FLEET_REPOSITORY: &str = "pamanseau/fleet-kubetee";
+const RELEASE_DERIVATION_INITDATA_PATH: &str =
+    "infrastructure/kubetee/infrastructure/litellm/production/initdata-litellm.toml";
+
+/// One validated `release_measurements` entry: the admission tuple and the
+/// image it names.
+struct ReleaseEntry<'a> {
+    image_ref: &'a str,
+    measurement: &'a str,
+    host_data: &'a str,
+}
+
+fn release_error(message: impl Into<String>) -> RegistryError {
+    RegistryError::Rejected(format!("release_measurements: {}", message.into()))
+}
+
+fn release_text<'a>(
+    entry: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Result<&'a str, RegistryError> {
+    entry
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| release_error(format!("{field} must be a string")))
+}
+
+/// The publisher's timestamp grammar (`[Tt]`, `[Zz]` or a numeric offset).
+fn release_time_is_valid(value: &str) -> bool {
+    parse_rfc3339(&value.to_ascii_uppercase()).is_some()
+}
+
+fn is_release_image_ref(value: &str) -> bool {
+    let Some((tag, digest)) = value
+        .strip_prefix(RELEASE_IMAGE_REPOSITORY)
+        .and_then(|rest| rest.split_once("@sha256:"))
+    else {
+        return false;
+    };
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+        && is_lowercase_hex(digest, 64)
+}
+
+fn is_release_pod_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && (bytes[0].is_ascii_digit() || bytes[0].is_ascii_lowercase())
+        && bytes[1..].iter().all(|byte| {
+            byte.is_ascii_digit() || byte.is_ascii_lowercase() || matches!(byte, b'.' | b'-')
+        })
+}
+
+fn validate_release_pods(value: Option<&serde_json::Value>) -> Result<(), RegistryError> {
+    let pods = value
+        .and_then(serde_json::Value::as_array)
+        .filter(|pods| !pods.is_empty())
+        .ok_or_else(|| release_error("pods must be a non-empty array"))?;
+    let names = pods
+        .iter()
+        .map(|pod| pod.as_str().filter(|name| is_release_pod_name(name)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| release_error("pods must name valid pod identities"))?;
+    if names
+        .iter()
+        .enumerate()
+        .any(|(index, name)| names[..index].contains(name))
+    {
+        return Err(release_error("pods must be distinct"));
+    }
+    Ok(())
+}
+
+/// A derived production entry, held to the publisher's derivation contract.
+fn validate_release_derivation(
+    value: &serde_json::Value,
+    host_data: &str,
+    measured_at: &str,
+) -> Result<(), RegistryError> {
+    let derivation = value
+        .as_object()
+        .filter(|derivation| {
+            derivation.len() == RELEASE_DERIVATION_FIELDS.len()
+                && RELEASE_DERIVATION_FIELDS
+                    .iter()
+                    .all(|field| derivation.contains_key(*field))
+        })
+        .ok_or_else(|| {
+            release_error(format!(
+                "derivation must contain exactly {}",
+                RELEASE_DERIVATION_FIELDS.join(", ")
+            ))
+        })?;
+    if release_text(derivation, "kind")? != RELEASE_DERIVATION_KIND {
+        return Err(release_error("unknown derivation kind"));
+    }
+    let staging_host_data = release_text(derivation, "staging_host_data")?;
+    if !is_lowercase_hex(staging_host_data, 64) {
+        return Err(release_error(
+            "staging_host_data must be 64 lowercase hexadecimal characters",
+        ));
+    }
+    if staging_host_data == host_data {
+        return Err(release_error(
+            "a derived entry must not repeat the staging host_data",
+        ));
+    }
+    let staging_measured_at = release_text(derivation, "staging_measured_at")?;
+    if !release_time_is_valid(staging_measured_at) || staging_measured_at != measured_at {
+        return Err(release_error(
+            "a derived entry keeps the staging measured_at",
+        ));
+    }
+    if !release_time_is_valid(release_text(derivation, "derived_at")?) {
+        return Err(release_error("derived_at must be an RFC 3339 timestamp"));
+    }
+    if release_text(derivation, "fleet_repository")? != RELEASE_DERIVATION_FLEET_REPOSITORY {
+        return Err(release_error(
+            "derivation names an unexpected Fleet repository",
+        ));
+    }
+    if !is_lowercase_hex(release_text(derivation, "fleet_commit")?, 40) {
+        return Err(release_error("fleet_commit must be a 40-hex commit id"));
+    }
+    if release_text(derivation, "initdata_path")? != RELEASE_DERIVATION_INITDATA_PATH {
+        return Err(release_error(
+            "derivation names an unexpected InitData path",
+        ));
+    }
+    if !derivation
+        .get("website_run_id")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|run_id| run_id >= 1)
+    {
+        return Err(release_error("website_run_id must be a positive integer"));
+    }
+    Ok(())
+}
+
+/// Validate the WHOLE signed allowlist before any selection: a malformed or
+/// repeated entry rejects the document instead of being skipped.
+fn release_entries(value: &serde_json::Value) -> Result<Vec<ReleaseEntry<'_>>, RegistryError> {
+    let items = value
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| release_error("must be a non-empty array"))?;
+    let mut entries: Vec<ReleaseEntry<'_>> = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item
+            .as_object()
+            .filter(|entry| {
+                RELEASE_ENTRY_FIELDS
+                    .iter()
+                    .all(|field| entry.contains_key(*field))
+                    && entry.keys().all(|key| {
+                        RELEASE_ENTRY_FIELDS.contains(&key.as_str()) || key == "derivation"
+                    })
+            })
+            .ok_or_else(|| {
+                release_error(
+                    "entries must contain only image_ref, measurement, host_data, measured_at, \
+                     pods and an optional derivation",
+                )
+            })?;
+        let image_ref = release_text(entry, "image_ref")?;
+        if !is_release_image_ref(image_ref) {
+            return Err(release_error(
+                "image_ref must name the full LiteLLM tag and digest",
+            ));
+        }
+        let measurement = release_text(entry, "measurement")?;
+        if !is_lowercase_hex(measurement, 96) {
+            return Err(release_error(
+                "measurement must be 96 lowercase hexadecimal characters",
+            ));
+        }
+        let host_data = release_text(entry, "host_data")?;
+        if !is_lowercase_hex(host_data, 64) {
+            return Err(release_error(
+                "host_data must be 64 lowercase hexadecimal characters",
+            ));
+        }
+        let measured_at = release_text(entry, "measured_at")?;
+        if !release_time_is_valid(measured_at) {
+            return Err(release_error("measured_at must be an RFC 3339 timestamp"));
+        }
+        validate_release_pods(entry.get("pods"))?;
+        if let Some(derivation) = entry.get("derivation") {
+            validate_release_derivation(derivation, host_data, measured_at)?;
+        }
+        if entries.iter().any(|seen| {
+            seen.image_ref == image_ref
+                && seen.measurement == measurement
+                && seen.host_data == host_data
+        }) {
+            return Err(release_error("an entry repeats a release identity"));
+        }
+        entries.push(ReleaseEntry {
+            image_ref,
+            measurement,
+            host_data,
+        });
+    }
+    Ok(entries)
+}
+
+fn match_report_version(report: &SnpReport, snp: &serde_json::Value) -> Result<(), RegistryError> {
+    if let Some(rv) = snp.get("report_version").and_then(|x| x.as_u64())
+        && rv != u64::from(report.version)
+    {
+        return Err(RegistryError::Rejected(format!(
+            "snp.report_version mismatch: got {}, expected {rv}",
+            report.version
+        )));
+    }
+    Ok(())
+}
+
+/// Admit an authenticated report against a signed SNP reference.
+///
+/// When the document carries `release_measurements`, that signed allowlist
+/// is the admission contract: the report's launch measurement and HOST_DATA
+/// must equal exactly one entry, whatever the document's current tuple is.
+/// Staging releases and both generations of a production rollout are
+/// entries of the same list. A document without the list keeps the original
+/// contract and must match its single current tuple. Callers must
+/// authenticate the AMD report and the document signature first.
+pub fn match_snp_release(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<SnpReleaseMatch, RegistryError> {
+    let Some(allowlist) = reference.get("release_measurements") else {
+        match_current_tuple(report, reference)?;
+        return Ok(SnpReleaseMatch::Current);
+    };
+    let entries = release_entries(allowlist)?;
+    let snp = reference
+        .get("snp")
+        .ok_or_else(|| RegistryError::Rejected("reference has no snp member".to_string()))?;
+    match_report_version(report, snp)?;
+    let measurement = hex::encode(report.measurement);
+    let host_data = hex::encode(report.host_data);
+    let mut members = entries
+        .iter()
+        .filter(|entry| entry.measurement == measurement && entry.host_data == host_data);
+    match (members.next(), members.next()) {
+        (Some(entry), None) => Ok(SnpReleaseMatch::Release {
+            image_ref: entry.image_ref.to_string(),
+        }),
+        (None, _) => Err(RegistryError::Rejected(format!(
+            "no signed release entry lists launch measurement {measurement} with host_data {host_data}"
+        ))),
+        (Some(_), Some(_)) => Err(RegistryError::Rejected(format!(
+            "ambiguous: several signed release entries list launch measurement {measurement} \
+             with host_data {host_data}"
+        ))),
+    }
+}
+
 /// Match the launch measurements independently of the optional identity pin.
 pub(crate) fn match_snp_measurements(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<(), RegistryError> {
+    match_snp_release(report, reference).map(|_| ())
+}
+
+/// The original single-tuple contract, for documents without an allowlist.
+fn match_current_tuple(
     report: &SnpReport,
     reference: &serde_json::Value,
 ) -> Result<(), RegistryError> {
@@ -577,15 +878,7 @@ pub(crate) fn match_snp_measurements(
         )));
     }
 
-    if let Some(rv) = snp.get("report_version").and_then(|x| x.as_u64())
-        && rv != u64::from(report.version)
-    {
-        return Err(RegistryError::Rejected(format!(
-            "snp.report_version mismatch: got {}, expected {rv}",
-            report.version
-        )));
-    }
-    Ok(())
+    match_report_version(report, snp)
 }
 
 fn identity_error(message: impl Into<String>) -> RegistryError {
