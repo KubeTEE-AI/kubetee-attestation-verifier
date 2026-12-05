@@ -12,7 +12,7 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 1 | **AMD chain** ARK→ASK→VCEK | `cert_chain` (or AMD KDS) | AMD root key (built into `sev`) |
 | 2 | **Report signature** | SNP report ECDSA P-384/SHA-384 over `to_bytes()[..0x2a0]` | the VCEK from (1) |
 | 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the caller's nonce + served keyset digest |
-| 4 | **Reference measurement** | `measurement` / `host_data` / `report_version` match `tee-measurements.json` (SNP) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
+| 4 | **Reference measurement** | `measurement` / `host_data` equal exactly one signed `release_measurements` entry of `tee-measurements.json` (SNP; `report_version` too) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
 | 5 | **TLS key possession** | TLS leaf SPKI SHA-256 == `spki_sha256` in the quote-bound keyset + a signature over the nonce | the TEE-attested keyset |
 | 6 | **Machine identity (CHIP_ID)** | SNP report `chip_id` matches an `active` entry in the signed `attestation.machine_identity` allowlist (`kubetee.snp-instance-identities/1`) | the signed `.well-known` docs (Ed25519) |
 
@@ -102,6 +102,35 @@ Diagnostics — see the KDS query + the 672-byte signed body:
 ```bash
 kubetee-attestation-verifier inspect evidence.json
 ```
+
+## SNP release membership
+
+`tee-measurements.json` describes one current production release, but more
+than one signed release serves at the same time: staging runs its own
+InitData (so its HOST_DATA differs), and a production rollout briefly serves
+both generations. The document therefore carries a signed allowlist:
+
+```json
+"release_measurements": [
+  {"image_ref": "ghcr.io/kubetee-ai/litellm-database:<tag>@sha256:<64 hex>",
+   "measurement": "<96 lowercase hex>", "host_data": "<64 lowercase hex>",
+   "measured_at": "<RFC 3339>", "pods": ["<pod>", "..."],
+   "derivation": {"kind": "production-initdata-from-staging-measurement", "...": "..."}}
+]
+```
+
+When the list is present it is the whole admission contract: the report's
+launch measurement and HOST_DATA must equal **exactly one** entry, and the
+PASS line names that entry's image. The document's current `snp` tuple does
+not admit a report by itself. The whole list is validated before any
+selection, with the publisher's rules (`scripts/release_measurements.py` in
+`kubetee-website`): a malformed or repeated entry rejects the document
+instead of being skipped, and two entries for one measured tuple are
+ambiguous and rejected. `report_version` is still enforced. A document
+without the list keeps the original single-tuple match.
+
+Staging serves its own TLS name, so verify it with
+`--tls-domain staging-llm.kubetee.ai`.
 
 ## Machine identity (AMD `CHIP_ID`) pinning
 

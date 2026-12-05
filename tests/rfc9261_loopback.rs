@@ -78,11 +78,18 @@ fn synthetic_tls_material() -> (
     rustls::pki_types::CertificateDer<'static>,
     rustls::pki_types::PrivateKeyDer<'static>,
 ) {
-    let certified =
-        rcgen::generate_simple_self_signed(vec![TLS_SERVER_NAME.to_string()]).expect("tls cert");
-    let cert = certified.cert.der().clone();
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
-    (cert, rustls::pki_types::PrivateKeyDer::Pkcs8(key))
+    // Explicit P-256: the verifier below offers only ECDSA_NISTP256_SHA256, and
+    // rcgen 0.14.11 moved KeyPair::generate() from P-256 to P-384.
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("tls key");
+    let cert = rcgen::CertificateParams::new(vec![TLS_SERVER_NAME.to_string()])
+        .expect("tls params")
+        .self_signed(&key_pair)
+        .expect("tls cert");
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+    (
+        cert.der().clone(),
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key),
+    )
 }
 
 fn spki_der(cert_der: &[u8]) -> Vec<u8> {

@@ -61,10 +61,10 @@ pub use envelope::{CertEntry, Envelope, KeyPossession, ParseError, SnpReport, pa
 pub use registry::{
     DeploymentConfigSurface, GENESIS_PREVIOUS, Record, RegistryError, SNP_MACHINE_IDENTITY_SCHEMA,
     SnpActiveIdentity, SnpIdentityCapture, SnpIdentityMatch, SnpMachineCustody, SnpMachineIdentity,
-    SnpRevokedIdentity, TRANSITION_TAG, content_hash, match_any_active_record,
+    SnpReleaseMatch, SnpRevokedIdentity, TRANSITION_TAG, content_hash, match_any_active_record,
     match_any_active_record_with_identity, match_snp_machine_identity, match_snp_reference,
-    match_snp_reference_with_identity, registry_records, tdx_evidence_node, tdx_regs,
-    transition_hash, verify_chain_links, verify_deployment_config, verify_history,
+    match_snp_reference_with_identity, match_snp_release, registry_records, tdx_evidence_node,
+    tdx_regs, transition_hash, verify_chain_links, verify_deployment_config, verify_history,
     verify_registry_signature,
 };
 pub use snp::{
@@ -144,6 +144,19 @@ pub struct VerifyInput<'a> {
     pub signing_key_b64url: Option<&'a str>,
     /// The `now` used for record expiry (defaults to wall-clock UTC).
     pub now_iso: Option<&'a str>,
+}
+
+/// The PASS line for an admitted report; a release member names its image.
+fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch) -> String {
+    match admitted {
+        registry::SnpReleaseMatch::Current => {
+            "PASS reference-measurement launch_measurement+host_data+report_version".to_string()
+        }
+        registry::SnpReleaseMatch::Release { image_ref } => format!(
+            "PASS reference-measurement signed release entry {image_ref} \
+             launch_measurement+host_data+report_version"
+        ),
+    }
 }
 
 pub fn verify(input: &VerifyInput<'_>) -> Verdict {
@@ -238,12 +251,9 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             || reference.pointer("/attestation/machine_custody").is_some();
         let reference_authenticated = matches!(&signature_check, Some(Ok(())));
         if snp_verified {
-            match registry::match_snp_measurements(&input.envelope.snp, reference) {
-                Ok(()) => {
-                    lines.push(
-                        "PASS reference-measurement launch_measurement+host_data+report_version"
-                            .to_string(),
-                    );
+            match registry::match_snp_release(&input.envelope.snp, reference) {
+                Ok(admitted) => {
+                    lines.push(reference_measurement_pass(&admitted));
                     if identity_present && !reference_authenticated {
                         match &signature_check {
                             // The FAIL reference-signature line above already
@@ -314,11 +324,8 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                 }
             }
         } else {
-            match registry::match_snp_measurements(&input.envelope.snp, reference) {
-                Ok(()) => lines.push(
-                    "PASS reference-measurement launch_measurement+host_data+report_version"
-                        .to_string(),
-                ),
+            match registry::match_snp_release(&input.envelope.snp, reference) {
+                Ok(admitted) => lines.push(reference_measurement_pass(&admitted)),
                 Err(e) => fail(&mut lines, format!("reference-measurement: {e}")),
             }
             lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
