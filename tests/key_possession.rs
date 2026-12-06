@@ -142,6 +142,7 @@ fn v2_step5_dispatch_requires_key_possession() {
         min_revision: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url: None,
         now_iso: None,
     };

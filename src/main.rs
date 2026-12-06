@@ -30,6 +30,11 @@ enum Cmd {
         /// TLS domain for the SPKI-pin check (default llm.kubetee.ai).
         #[arg(long, default_value = "llm.kubetee.ai")]
         tls_domain: String,
+        /// Fail unless the connection's TLS key (from --tls-leaf) is the
+        /// quote-bound per-boot key generated in the guest. Without it the
+        /// custody result is reported as PASS or UNPROVEN only.
+        #[arg(long)]
+        require_guest_tls_key: bool,
         /// Path to the signed SNP reference (`tee-measurements.json`).
         #[arg(long)]
         reference: Option<PathBuf>,
@@ -151,6 +156,7 @@ fn main() {
             evidence,
             tls_leaf,
             tls_domain,
+            require_guest_tls_key,
             reference,
             registry,
             registry_revision,
@@ -272,6 +278,7 @@ fn main() {
                 min_revision,
                 tls_leaf_der: tls_leaf_der.as_deref(),
                 tls_domain: &tls_domain,
+                require_guest_tls_key,
                 signing_key_b64url,
                 now_iso: now_iso.as_deref(),
             };

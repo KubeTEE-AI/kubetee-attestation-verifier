@@ -53,8 +53,8 @@ pub mod tdx_identity;
 pub use binding::{
     BindingError, KEY_ATTESTATION_TAG, POSSESSION_ALG, POSSESSION_INPUT, PURPOSE_V2,
     decode_pkix_pubkey, keyset_digest, normalize_nonce, report_data_preimage_v2,
-    report_data_statement_v2, report_data_v2, verify_binding, verify_key_possession,
-    verify_spki_pin,
+    report_data_statement_v2, report_data_v2, spki_sha256, verify_binding, verify_key_possession,
+    verify_spki_pin, verify_tls_key_is_bound_key,
 };
 pub use ear::EarVerificationPolicy;
 pub use envelope::{CertEntry, Envelope, KeyPossession, ParseError, SnpReport, parse_envelope};
@@ -130,6 +130,10 @@ pub struct VerifyInput<'a> {
     /// Raw TLS leaf (DER) served on the connection.
     pub tls_leaf_der: Option<&'a [u8]>,
     pub tls_domain: &'a str,
+    /// Require the connection's TLS key to be the quote-bound per-boot key
+    /// (generated in the guest, never released by a KBS). When false the
+    /// custody result is reported but does not change the verdict.
+    pub require_guest_tls_key: bool,
     /// `kubetee.tee-measurements-signing-key-2026.json` `public_key.x`.
     /// Reference signature verification is what makes the identity block
     /// tamper-evident. REQUIRED whenever the reference carries a
@@ -479,9 +483,27 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                         }
                     }
                 }
+                // (5b) TLS-key custody: the connection's key must be the
+                // quote-bound per-boot key, not a KBS-released serving key.
+                match binding::verify_tls_key_is_bound_key(input.envelope, &leaf) {
+                    Ok(()) => lines.push(
+                        "PASS tls-key-custody the connection key is the quote-bound per-boot key"
+                            .to_string(),
+                    ),
+                    Err(e) if input.require_guest_tls_key => {
+                        fail(&mut lines, format!("tls-key-custody: {e}"))
+                    }
+                    Err(e) => lines.push(format!("UNPROVEN tls-key-custody: {e}")),
+                }
             }
             Err(e) => fail(&mut lines, format!("tls-leaf: {e}")),
         }
+    } else if input.require_guest_tls_key {
+        fail(
+            &mut lines,
+            "tls-key-custody: no TLS leaf was supplied, so the connection key cannot be checked"
+                .to_string(),
+        );
     }
 
     let pass = !lines.iter().any(|l| l.starts_with("FAIL"));

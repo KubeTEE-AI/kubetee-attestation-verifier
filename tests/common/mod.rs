@@ -80,13 +80,26 @@ pub fn v2_envelope(
     report_data: [u8; 64],
     possession_signature: Option<Vec<u8>>,
 ) -> kubetee_attestation_verifier::Envelope {
+    let doc: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
+    v2_envelope_over(doc, key, nonce, context, report_data, possession_signature)
+}
+
+/// `v2_envelope` over a caller-modified fixture document: the binding commits
+/// the digest of whatever keyset `doc` carries.
+pub fn v2_envelope_over(
+    mut doc: serde_json::Value,
+    key: &BootKey,
+    nonce: &str,
+    context: &str,
+    report_data: [u8; 64],
+    possession_signature: Option<Vec<u8>>,
+) -> kubetee_attestation_verifier::Envelope {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use kubetee_attestation_verifier as kv;
 
     let pkix_b64url = URL_SAFE_NO_PAD.encode(&key.pkix);
     let lower = nonce.trim().to_lowercase();
 
-    let mut doc: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
     doc["nonce"] = serde_json::json!(nonce);
     // The served keyset is the fixture's own — the binding's `keyset_digest`
     // MUST be the real digest of it (verify_binding recomputes it).
@@ -153,6 +166,48 @@ pub fn v2_keyset_bound_envelope(
         kv::keyset_digest(&template.keyset)
     );
     v2_bound_envelope(key, nonce, &context)
+}
+
+/// A self-consistent v2 envelope whose served keyset names `leaf_der`'s key
+/// as the llm.kubetee.ai TLS key, bound into report_data like any keyset.
+pub fn v2_tls_key_envelope(
+    key: &BootKey,
+    leaf_der: &[u8],
+    nonce: &str,
+) -> kubetee_attestation_verifier::Envelope {
+    use kubetee_attestation_verifier as kv;
+    let spki = kv::spki_sha256(&x509_leaf(leaf_der)).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
+    for entry in doc["keyset"]["tls_public_keys"].as_array_mut().unwrap() {
+        if entry["domain"] == "llm.kubetee.ai" {
+            entry["spki_sha256"] = serde_json::json!(spki);
+        }
+    }
+    let keyset = kv::parse_envelope(&doc.to_string()).unwrap().keyset;
+    let context = format!(
+        "llm.kubetee.ai/tls-possession/{}",
+        kv::keyset_digest(&keyset)
+    );
+    let report_data = bound_rd(key, nonce, &context);
+    v2_envelope_over(doc, key, nonce, &context, report_data, None)
+}
+
+/// A leaf certificate for `key`, as a CA issues it from the guest's CSR. It
+/// is self-signed here because only its SubjectPublicKeyInfo is under test.
+pub fn leaf_for(key: &BootKey, domain: &str) -> Vec<u8> {
+    use p256::pkcs8::EncodePrivateKey as _;
+    let pkcs8 = key.signing.to_pkcs8_der().unwrap();
+    let key_pair = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_bytes().to_vec()),
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    )
+    .unwrap();
+    rcgen::CertificateParams::new(vec![domain.to_string()])
+        .unwrap()
+        .self_signed(&key_pair)
+        .unwrap()
+        .der()
+        .to_vec()
 }
 
 pub fn nonce_hex(seed: u8) -> String {

@@ -75,6 +75,7 @@ fn v4_verify_passes_self_contained() {
         min_revision: None,
         tls_leaf_der: None,
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url: Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
         now_iso: None,
     };

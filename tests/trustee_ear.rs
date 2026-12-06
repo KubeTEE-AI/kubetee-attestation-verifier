@@ -135,6 +135,7 @@ fn run_raw(
         min_revision: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url: Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
         now_iso,
         ear_policy: policy.as_ref(),

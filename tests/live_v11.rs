@@ -36,6 +36,7 @@ fn input<'a>(
         min_revision: None,
         tls_leaf_der: Some(leaf),
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url: Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
         now_iso: Some("2026-11-28T12:08:37Z"),
     }

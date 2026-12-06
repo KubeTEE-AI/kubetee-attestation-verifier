@@ -214,6 +214,7 @@ fn verify_tdx_with_history_and_options(
         min_revision: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url,
         now_iso: Some("2026-11-29T00:00:00Z"),
         tdx_collateral: collateral,
