@@ -68,6 +68,7 @@ fn verify_with_registry(
         min_revision,
         tls_leaf_der: None,
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url: None,
         now_iso: None,
     })

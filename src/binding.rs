@@ -19,6 +19,8 @@ pub enum BindingError {
     TlsPossession(String),
     #[error("key possession proof failed: {0}")]
     KeyPossession(String),
+    #[error("TLS key custody not proven: {0}")]
+    TlsKeyCustody(String),
 }
 
 /// Phase 6 (zero-operator-trust) binding version: the quote binds a
@@ -414,6 +416,34 @@ pub fn verify_key_possession(env: &Envelope) -> Result<(), BindingError> {
     let signature = parse_p256_signature(&sig)?;
     vk.verify(&env.snp.report_data, &signature)
         .map_err(|_| BindingError::KeyPossession("signature does not verify".to_string()))
+}
+
+/// TLS-key custody: the connection's TLS leaf must carry the quote-bound
+/// per-boot key itself (`pkix_pubkey_b64url` in the v2 statement). The guest
+/// generates that key and the hardware quote commits it, so when the leaf
+/// carries it the serving key has no copy outside the attested guest. A
+/// KBS-released serving key passes the SPKI pin and key possession, but not
+/// this check.
+pub fn verify_tls_key_is_bound_key(
+    env: &Envelope,
+    leaf: &x509_cert::Certificate,
+) -> Result<(), BindingError> {
+    let statement: serde_json::Value = serde_json::from_str(&env.bindings.report_data_statement)
+        .map_err(|e| BindingError::TlsKeyCustody(format!("v2 statement is not JSON: {e}")))?;
+    let pkix_b64 = statement
+        .get("pkix_pubkey_b64url")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| {
+            BindingError::TlsKeyCustody("v2 statement missing pkix_pubkey_b64url".to_string())
+        })?;
+    let bound = sha256_hex(&decode_pkix_pubkey(pkix_b64)?);
+    let served = spki_sha256(leaf)?;
+    if served != bound {
+        return Err(BindingError::TlsKeyCustody(format!(
+            "the TLS leaf key {served} is not the quote-bound per-boot key {bound}"
+        )));
+    }
+    Ok(())
 }
 
 /// Parse an ECDSA P-256 signature: DER (ASN.1) first — the canonical wire

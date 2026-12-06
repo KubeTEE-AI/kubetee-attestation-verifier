@@ -59,6 +59,7 @@ fn verify_with_optional_key(reference: &Value, signing_key_b64url: Option<&str>)
         min_revision: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url,
         now_iso: Some("2026-11-28T12:08:37Z"),
     })
@@ -477,6 +478,7 @@ fn identity_pin_is_not_evaluated_before_amd_report_verification() {
         min_revision: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
         signing_key_b64url: Some(&key),
         now_iso: Some("2026-11-28T12:08:37Z"),
     });
