@@ -18,10 +18,14 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 
 Every check **fails closed**: a mismatch, a malformed field, or an absent
-expected value is a FAIL, never a pass. TLS key custody is the exception until
-the gateway serves its per-boot key: without `--require-guest-tls-key` it
-reports PASS or UNPROVEN and leaves the verdict unchanged. A gateway whose
-serving key comes from a KBS reports UNPROVEN.
+expected value is a FAIL, never a pass. TLS key custody is checked whenever
+`--tls-leaf` is given: since 2026-12-07 both KubeTEE gateways
+(`llm.kubetee.ai`, `staging-llm.kubetee.ai`) generate their TLS key in the
+guest and have it certified there, so a connection key that is not the
+quote-bound per-boot key is a FAIL. `--allow-kbs-tls-key` reports it as
+UNPROVEN instead, for a gateway that still serves a KBS-released key.
+`--require-guest-tls-key` also fails when no `--tls-leaf` is given; the two
+flags are mutually exclusive (exit code `2`).
 
 ## Build
 
