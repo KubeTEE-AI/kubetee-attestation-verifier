@@ -11,7 +11,7 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 |---|-------|-------------------|-----------|
 | 1 | **AMD chain** ARK→ASK→VCEK | `cert_chain` (or AMD KDS) | AMD root key (built into `sev`) |
 | 2 | **Report signature** | SNP report ECDSA P-384/SHA-384 over `to_bytes()[..0x2a0]` | the VCEK from (1) |
-| 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the caller's nonce + served keyset digest |
+| 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the envelope's nonce (the caller compares it with its own, see Usage) + served keyset digest |
 | 4 | **Reference measurement** | `measurement` / `host_data` equal exactly one signed `release_measurements` entry of `tee-measurements.json` (SNP; `report_version` too) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
 | 5 | **Key possession** | TLS leaf SPKI SHA-256 == `spki_sha256` in the quote-bound keyset, and a `key_possession` ECDSA P-256 signature over the quote-bound `report_data` by the per-boot key the v2 statement commits | the hardware quote |
 | 6 | **Machine identity (CHIP_ID)** | SNP report `chip_id` matches an `active` entry in the signed `attestation.machine_identity` allowlist (`kubetee.snp-instance-identities/1`) | the signed `.well-known` docs (Ed25519) |
@@ -39,9 +39,28 @@ Pure-Rust crypto (`crypto_nossl`) — **no OpenSSL**, so it builds on macOS-ARM
 ## Usage
 
 ```bash
-# 1. Fetch evidence with a caller nonce (64 hex chars):
-NONCE=$(python3 -c 'import secrets;print(secrets.token_hex(32))')
-curl -sS "https://llm.kubetee.ai/v1/attestation?nonce=$NONCE" > evidence.json
+# 1. Fetch evidence with a fresh caller nonce (64 hex chars), and the TLS leaf
+#    of the SAME connection. Each gateway replica generates its own TLS key,
+#    so a leaf read over a second connection (for example `openssl s_client`
+#    after `curl`) can come from another replica and fails TLS key custody.
+#    The verifier checks the statement against the envelope's own `nonce`
+#    field; it never sees the nonce you sent, so compare the two here.
+python3 - <<'PY'
+import http.client, json, secrets, ssl
+nonce = secrets.token_hex(32)
+ctx = ssl.create_default_context()
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+conn = http.client.HTTPSConnection("llm.kubetee.ai", context=ctx, timeout=60)
+conn.request("GET", "/v1/attestation?nonce=" + nonce)
+resp = conn.getresponse()
+body = resp.read()
+leaf = conn.sock.getpeercert(binary_form=True)  # same connection as the evidence
+conn.close()
+assert resp.status == 200, resp.status
+assert json.loads(body)["nonce"] == nonce, "evidence nonce is not ours"
+open("evidence.json", "wb").write(body)
+open("tls_leaf.der", "wb").write(leaf)
+PY
 
 # 2. Fetch the signed reference + the pinned signing key. The reference's
 #    Ed25519 signature — verified against that pinned key — is what makes the
@@ -55,9 +74,6 @@ curl -sS https://kubetee.ai/.well-known/tee-measurements-signing-key-2026.json >
 
 # 3. Verify — self-contained: the evidence's own cert_chain (VCEK→ASK→ARK)
 #    is the chain of trust. No AMD KDS needed (gateway 1.110.2-kubetee.6+).
-openssl s_client -connect llm.kubetee.ai:443 -servername llm.kubetee.ai \
-  </dev/null 2>/dev/null | openssl x509 -outform DER > tls_leaf.der
-
 kubetee-attestation-verifier verify \
   --evidence evidence.json --kds=false \
   --reference reference.json \
