@@ -25,16 +25,23 @@ enum Cmd {
         #[arg(long)]
         evidence: PathBuf,
         /// The TLS leaf (DER or PEM) served on the connection. Omit to skip TLS-possession.
+        /// When given, the connection's key must be the quote-bound per-boot
+        /// key generated in the guest (TLS-key custody), unless
+        /// --allow-kbs-tls-key is passed.
         #[arg(long)]
         tls_leaf: Option<PathBuf>,
         /// TLS domain for the SPKI-pin check (default llm.kubetee.ai).
         #[arg(long, default_value = "llm.kubetee.ai")]
         tls_domain: String,
-        /// Fail unless the connection's TLS key (from --tls-leaf) is the
-        /// quote-bound per-boot key generated in the guest. Without it the
-        /// custody result is reported as PASS or UNPROVEN only.
+        /// Fail unless the connection's TLS key is the quote-bound per-boot
+        /// key generated in the guest, and also when no --tls-leaf is given.
         #[arg(long)]
         require_guest_tls_key: bool,
+        /// Report TLS-key custody as UNPROVEN instead of failing when the
+        /// connection's key is not the quote-bound per-boot key (a gateway
+        /// that still serves a KBS-released key).
+        #[arg(long, conflicts_with = "require_guest_tls_key")]
+        allow_kbs_tls_key: bool,
         /// Path to the signed SNP reference (`tee-measurements.json`).
         #[arg(long)]
         reference: Option<PathBuf>,
@@ -157,6 +164,7 @@ fn main() {
             tls_leaf,
             tls_domain,
             require_guest_tls_key,
+            allow_kbs_tls_key,
             reference,
             registry,
             registry_revision,
@@ -225,7 +233,12 @@ fn main() {
                 .collect();
             let hist: Vec<&serde_json::Value> =
                 registry_doc.iter().chain(revision_docs.iter()).collect();
-            let tls_leaf_der = tls_leaf.as_ref().and_then(read_leaf);
+            let tls_leaf_der = tls_leaf.as_ref().map(|path| {
+                read_leaf(path).unwrap_or_else(|| {
+                    eprintln!("cannot read TLS leaf {}", path.display());
+                    std::process::exit(2);
+                })
+            });
             let ear_jwks_doc = ear_jwks.map(|path| {
                 let text = read(&path);
                 serde_json::from_str(&text).unwrap_or_else(|e| {
@@ -278,7 +291,8 @@ fn main() {
                 min_revision,
                 tls_leaf_der: tls_leaf_der.as_deref(),
                 tls_domain: &tls_domain,
-                require_guest_tls_key,
+                require_guest_tls_key: require_guest_tls_key
+                    || (tls_leaf.is_some() && !allow_kbs_tls_key),
                 signing_key_b64url,
                 now_iso: now_iso.as_deref(),
             };
