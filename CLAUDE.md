@@ -1,6 +1,6 @@
 # CLAUDE.md: kubetee-attestation-verifier
 
-Guidance for Claude Code in this repository. Public. The KubeTEE root workspace (`pamanseau/kubetee-ai`, submodule `kubetee-attestation-verifier/`) has the platform-wide rules, including `.claude/rules/attestation.md`; this file covers what is specific here.
+Guidance for Claude Code (and any contributor) in this public repository.
 
 ## What this is
 
@@ -13,14 +13,15 @@ An independent, **fail-closed** Rust verifier for the KubeTEE TEE attestation en
 
 ## Build and test
 
-Stable Rust (`rust-version = 1.88.0`, edition 2024). CI (`.github/workflows/ci.yml`) runs exactly:
+Stable Rust (`rust-version = 1.88.0`, edition 2024). CI (`.github/workflows/ci.yml`) runs these three on every push and pull request:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo build --release
 ```
+
+Build the binary with `cargo build --release` (not a CI step).
 
 `Cargo.lock` is gitignored, so `--locked` fails on a fresh clone; consumers (the skill) ship their own lock. Pure-Rust crypto (`sev` with `crypto_nossl`): no OpenSSL, builds on macOS ARM.
 
@@ -34,12 +35,11 @@ cargo build --release
 - Security-bearing dependencies (crypto, parsing, attestation): pin exactly, record the upstream commit and the artifact checksum (see `README.md`, "Provenance", for `sev`). When you touch a dependency, take the newest stable release.
 - Keep the README's check table and flag descriptions in step with the code in the same PR.
 
-## Workflow
+## Contributing
 
-Work in a worktree `~/VisualStudioCode/kubetee/worktrees/kubetee-attestation-verifier_<topic>` on a named branch and open a PR against `main`. Several lanes are often open at once; keep each PR to one lane. Workers do not merge; the orchestrator session does (root `.claude/rules/orchestration.md`). Commits: `<type>(<scope>): <description>`.
+Open a pull request against `main` from a named branch, one topic per pull request, with the tests that cover it. Commit messages: `<type>(<scope>): <description>`.
 
 ## Pointers
 
 - `README.md`: checks, usage (capture the TLS leaf on the same connection as the evidence), SNP release membership, CHIP_ID and TDX PIID pinning, provenance, test vectors.
-- Root workspace `docs/claude/COCO-TRUSTEE.md`: what the Trustee appraisal does and does not prove.
-- Root workspace `docs/plans/INDEX.md`: the attestation lane and its open PRs.
+- `.github/workflows/ci.yml`: the CI gate.
