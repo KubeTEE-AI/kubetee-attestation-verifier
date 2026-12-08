@@ -71,6 +71,7 @@ fn v4_verify_passes_self_contained() {
         snp_reference: Some(&reference),
         registry: None,
         tdx_collateral: None,
+        tdx_dcap: None,
         registry_history: None,
         min_revision: None,
         min_reference_version: None,

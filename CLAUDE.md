@@ -6,7 +6,7 @@ Guidance for Claude Code (and any contributor) in this public repository.
 
 An independent, **fail-closed** Rust verifier for the KubeTEE TEE attestation envelope. A third party (Chutes, SayGM, gm-miner, an auditor) runs it to check a KubeTEE gateway's evidence without trusting any KubeTEE-owned endpoint. `README.md`, "What it proves", lists the checks and their trust roots.
 
-- `src/`: the library and the CLI (`main.rs`); `snp.rs` (report, AMD chain), `kds.rs` (optional AMD KDS fetch), `registry.rs` (signed `.well-known` references, anti-rollback), `binding.rs`, `envelope.rs`, `ear.rs`, `tdx_identity.rs`; `src/bin/snp-report-bytes.rs` is a diagnostic.
+- `src/`: the library and the CLI (`main.rs`); `snp.rs` (report, AMD chain), `kds.rs` (optional AMD KDS fetch), `registry.rs` (signed `.well-known` references, anti-rollback), `binding.rs`, `envelope.rs`, `ear.rs`, `tdx_identity.rs`, `tdx_dcap.rs` (Intel DCAP quote verification through `dcap-qvl`, evidence binding), `intel_pcs.rs` (optional Intel PCS collateral fetch); `src/bin/snp-report-bytes.rs` is a diagnostic.
 - `kubetee-ea/`: workspace member, RFC 9261 exported authenticators.
 - `tests/`: offline suites over frozen live captures and corrupted variants. No network at test time.
 - Downstream: the `kubetee-attestation-verification` skill in `KubeTEE-AI/kubetee-skills` builds this repo **at a pinned commit**. A change here reaches clients only when that pin moves.

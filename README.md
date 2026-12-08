@@ -20,6 +20,9 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 10 | **TCB minimum** | each SPL of each AMD-signed TCB version in the report (`reported_tcb`, `committed_tcb`, `launch_tcb`, `current_tcb`) is at least the signed `snp.tcb` minimum, component by component (a report carrying an `fmc` SPL in any of them fails closed: the reference format has no `fmc` minimum) | the signed `.well-known` docs (Ed25519) + the VCEK binding in (1) |
 | 11 | **Reference anti-rollback** | the signed reference's `schema` is `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is not after the verification time, and `version` is at least `--min-reference-version` | the signed `.well-known` docs (Ed25519) |
 | 12 | **Registry signature + anti-rollback** | every supplied registry revision verifies under the pinned key, on the SNP path too, before its chain and `--min-revision` floor are reported as verified | the signed `.well-known` docs (Ed25519) |
+| 13 | **TDX quote (Intel DCAP)** | the relayed backend's raw `quote`, with Intel collateral (`--tdx-collateral` or Intel PCS): PCK chain, both CRLs, QE report and attestation-key binding, quote signature, TCB info and QE identity signatures and validity, TCB status, TD attributes (DEBUG fails) | the Intel SGX Root CA built into the verifier (sha256 `44a0196b…74d3`) |
+| 14 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce`, the statement commits the keyset digest, the event log replays to RTMR0-3, and the relayed register and digest fields equal the quote's | the quote from (13) |
+| 15 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (13) matches an `active`, unrevoked entry of the selected registry record's `machine_identity` | the signed registry (Ed25519) + the quote from (13) |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 
 Every check **fails closed**: a mismatch, a malformed field, or an absent
@@ -125,6 +128,40 @@ kubetee-attestation-verifier verify \
 (`evidence.tdx`) against `tee-measurements-registry.json`. On a pure SNP
 gateway envelope (no TDX relay) that check is **skipped** — the SNP
 `reference-measurement` check is the applicable one there.
+
+When the selected registry record carries `machine_identity`, the verifier
+needs Intel collateral for the relayed quote and gets it in one of two ways.
+Both go through the same checks; no flag skips one.
+
+```bash
+# Default: fetch the collateral from Intel PCS (TLS 1.3, two Intel hosts).
+kubetee-attestation-verifier verify \
+  --evidence evidence.json --kds=false \
+  --registry registry.json
+
+# Offline: read it from a file. --save-tdx-collateral on an online run writes
+# that file; it is good until Intel's `nextUpdate` (about 30 days).
+kubetee-attestation-verifier verify \
+  --evidence evidence.json --kds=false \
+  --registry registry.json \
+  --tdx-collateral intel_collateral.json
+```
+
+* `--intel-pcs=false` without `--tdx-collateral` makes no request. An identity
+  record then fails closed (`FAIL registry rejected: tdx-machine-identity: verified
+  Intel PCK collateral is required (fail-closed)`). A failed fetch does the
+  same, after a `note: Intel collateral fetch failed` line.
+* No request is made when the selected record has no `machine_identity`, or
+  when the envelope has no TDX relay. Such a run prints what it printed before
+  (`UNPINNED tdx-machine-identity legacy registry record`).
+* `--tdx-collateral` always runs checks 13 and 14, with or without an identity
+  record.
+* `--tdx-nonce HEX` names the nonce the backend quote was minted for, when it
+  is not the envelope's own `nonce`. The default is the envelope's nonce, so a
+  quote copied from another request fails check 14.
+* `--tdx-accept-tcb-status STATUS` (repeatable) accepts one more Intel TCB
+  status, for example `SWHardeningNeeded`. The default accepts `UpToDate`
+  only. `Revoked` cannot be accepted.
 
 Whenever a registry is supplied, its Ed25519 signature (and that of every
 `--registry-revision`) is verified against the pinned key **first**, on the
@@ -267,11 +304,10 @@ optional machine-identity expectation:
   `--no-reference-signature` leaves it unchecked) and reports
   `UNPINNED legacy reference (chip_id not checked)`.
 
-Status — **not production-live for TDX PIID**: the policy and matcher are a
-local, tested library implementation with synthetic identity material and keys.
-There is no new TDX identity publication, live PCK verifier integration,
-deployment, or live pin read-back in this change. Vendor machine custody remains
-a TCB caveat.
+Status for TDX PIID: the verifier checks a relayed TDX quote against Intel
+collateral and matches its PIID (see the next section). The published registry
+(revision 3) carries no TDX `machine_identity` yet, so today every TDX record
+reports `UNPINNED`. Vendor machine custody remains a TCB caveat.
 
 ## Machine identity (Intel TDX PIID) pinning
 
@@ -314,11 +350,15 @@ must have a PIID; Processor CA collateral must not have one.
   metadata, capture fields and both custody strings are strictly validated;
   timestamps must be RFC3339 and `inventory_ref` an absolute URI. Unknown fields
   are rejected rather than ignored.
-* Capture `pck_ca`, `quote_sha256`, and `verifier` must exactly match the typed
-  collateral. The selected TDX node's raw base64 `quote` is decoded and its
-  SHA-256 must independently equal collateral `quote_sha256`; missing/malformed
-  raw quote bytes or a different raw quote fails. Parsed register claims cannot
-  substitute for the raw quote. Valid verifier values are `intel-dcap` and
+* Capture `pck_ca` and `verifier` must match the typed collateral. Capture
+  `quote_sha256` is provenance: it records which quote the registry publisher
+  read the PIID from. Its format is checked, but it does **not** have to equal
+  the observed quote, so a fresh quote from a listed machine passes. What ties
+  the identity to the request is the collateral: the selected TDX node's raw
+  base64 `quote` is decoded and its SHA-256 must equal the collateral's
+  `quote_sha256`; missing or malformed raw quote bytes, or collateral verified
+  for another quote, fails. Parsed register claims cannot substitute for the
+  raw quote. Valid verifier values are `intel-dcap` and
   `intel-trust-authority`.
 * `VerifiedTdxCollateral::from_verified_intel_pck` is a typed boundary for
   metadata returned by an **already-successful external Intel TDX/PCK
@@ -330,9 +370,13 @@ must have a PIID; Processor CA collateral must not have one.
   record is considered: differing identity/custody metadata is an ambiguous
   rejection independent of order, while exact duplicates are accepted.
   Signature/measurement failures skip identity; an identity-bearing record
-  without a pinned key fails closed. The current CLI supplies no Intel
-  collateral, so any TDX identity policy fails closed there rather than
-  fabricating a verification result.
+  without a pinned key fails closed. The collateral comes from the built-in
+  Intel DCAP path (`VerifyInput.tdx_dcap`, which the CLI fills) or from the
+  caller's own verifier (`VerifyInput.tdx_collateral`, which wins when both are
+  given). With neither, or when the DCAP path failed, an identity policy fails
+  closed (`FAIL registry rejected: tdx-machine-identity: …`, or `SKIP
+  tdx-machine-identity tdx-quote-unverified` next to the `FAIL tdx-quote` or
+  `FAIL tdx-evidence-binding` line).
 * A selected legacy record with neither direct identity nor direct custody is
   explicitly `UNPINNED`; it is not an identity PASS.
 
@@ -341,6 +385,77 @@ must have a PIID; Processor CA collateral must not have one.
 its direct signature-covered metadata. Direct callers of
 `match_tdx_machine_identity` must perform those registry authentication and
 measurement steps first; that matcher does not authenticate them itself.
+
+### Built-in Intel DCAP path: what is and is not checked
+
+`tdx_dcap::verify_tdx_quote` does the cryptography with the `dcap-qvl` crate
+(see Provenance) and adds its own acceptance rules. `intel_pcs` fetches
+collateral. Checked, each one a FAIL when it does not hold:
+
+* The trust anchor is the Intel SGX Root CA compiled into the verifier, and its
+  SHA-256 is compared with a constant on every call. A root inside collateral or
+  inside the quote is never an anchor.
+* The PCK chain is the one in the quote, built to that root. Collateral that
+  brings its own PCK chain is refused.
+* The Intel root CRL and the PCK CRL: signature, validity window, and no
+  revoked certificate on any path (PCK chain, TCB signing chain).
+* The QE report signature by the PCK key, the QE report's hash binding of the
+  attestation key, and the quote signature by the attestation key over the
+  header and the TD report.
+* TCB info and QE identity: signature, issuer chain, `issueDate`/`nextUpdate`
+  against the verification time (`--now-iso`, default the system clock), the QE
+  report against the QE identity, the TDX module's signer and SEAM attributes
+  against the TCB info, and the TCB level for the PCK certificate's FMSPC and
+  the quote's TEE TCB SVN.
+* TCB status: `UpToDate` only, unless more are named. `Revoked` never.
+* TD attributes: DEBUG set fails.
+* The PCK issuer is Intel's Platform CA or Processor CA, and the PIID is the
+  16 bytes of the PCK extension. A Platform CA certificate must have one; a
+  Processor CA certificate has none.
+* Evidence binding: `report_data[..32]` is the SHA-256 of
+  `report_data_statement`, `report_data[32..]` is the nonce, the statement's
+  `keyset_digest` is the digest of the relayed keyset, the event log replays to
+  the quote's RTMR0-3, and every relayed register and the `digest` member
+  equal the quote's.
+* Quote format: version 4, ECDSA P-256, TEE type TDX, a TD 1.0 report, PCK
+  chain in the quote (certification data type 5). Anything else fails.
+
+Not checked, or checked less than you might assume:
+
+* **Bytes after the signature data.** Attestation agents return the quote in a
+  larger zero-filled buffer (the captured quotes carry 307 such bytes). Those
+  bytes are not signed. The verifier requires them to be zero and accepts any
+  number of them, so two byte strings with different SHA-256 digests can be the
+  same quote. The collateral digest is over the bytes as presented.
+* **Advisories.** The Intel advisory IDs of the matched TCB level are printed
+  (`advisories=`), not gated. Gate on the TCB status.
+* **TD attributes other than DEBUG**, `XFAM` and `MRSEAM` are not compared
+  with a policy of ours. The TDX module is judged through Intel's TCB info
+  (module signer, SEAM attributes, TCB status).
+* **PCK extension flags** (dynamic platform, cached keys, SMT enabled) are not
+  compared with a policy.
+* **Which collateral to fetch** is read from the quote's PCK certificate before
+  anything is verified. This only selects public Intel documents; the quote and
+  the documents are then both verified. A wrong selection fails, it does not
+  pass.
+* **Freshness of a collateral file.** A file is accepted while Intel's validity
+  window holds (about 30 days). A revocation Intel publishes inside that window
+  is not seen offline. Fetch from Intel PCS when that matters.
+* **Intel PCS transport.** TLS 1.3 minimum, HTTPS only, no redirects, the
+  operating system's trust store; no certificate pin. The documents are verified against the Intel SGX Root CA
+  whatever the transport returned.
+* **The nonce of a relayed quote.** By default it must be the envelope's
+  `nonce`. No gateway envelope that relays a backend quote was available when
+  this was written, so the default is untested against a live relay; the test
+  vectors are backend envelopes placed at `evidence.tdx` with `--tdx-nonce`.
+* **GPU evidence** in the backend envelope (`gpu`) is not verified.
+* **Quote version 5, TD 1.5 reports, and quotes without an embedded PCK chain**
+  are refused, not verified. There is no test vector for them.
+* **TCB statuses other than `UpToDate`** and **Processor CA** platforms have no
+  real test vector: both captured machines are `UpToDate` Platform CA
+  platforms.
+* The PIID says which platform signed the quote. It does not say who operates
+  that platform; that is what `machine_custody` records, as a claim.
 
 ## Provenance
 
@@ -392,12 +507,62 @@ Dependency policy: `use-latest-library-versions.mdc` — every dep is pinned
 exactly to the latest stable upstream release, re-checked on every manifest
 touch.
 
+### `dcap-qvl` (Intel TDX quote verification)
+
+`dcap-qvl = "=0.7.1"` with `default-features = false, features = ["std",
+"rustcrypto", "default-x509"]`: pure Rust, no `ring`, no OpenSSL, none of the
+crate's HTTP clients and none of its default collateral servers. This verifier
+writes its own Intel PCS client (`src/intel_pcs.rs`) and passes its own copy of
+the Intel SGX Root CA.
+
+Why this crate and not our own code: quote verification is a chain of
+signature and hash checks plus Intel's TCB matching rules, where a home-made
+version is more likely to be wrong than a maintained one. This crate is pure
+Rust, had its latest release on 2026-11-03, and lets the caller pass the root
+certificate and the collateral. Alternatives looked at on 2026-12-08:
+`intel-tee-quote-verification-rs` binds to Intel's C library (not pure Rust,
+needs the system QVL), `dcap-rs` has had no release since 2024, `tdx-quote`
+parses but does not verify collateral.
+
+* **Source:** `Phala-Network/dcap-qvl`, tag `v0.7.1`, commit
+  `05c200b752ecb824b73e5b1ae63cc047f1702ab2` (2026-11-03).
+* **crates.io `0.7.1` tarball sha256:**
+  `c5f6e38c49510fd608390d02882bb1872d309c31325a120de1eed6c7160ba7e2`. Its
+  `.cargo_vcs_info.json` names the commit above.
+* **It pins `dcap-qvl-webpki = "=0.103.15"`** (crates.io `0.103.15+dcap.1`,
+  sha256 `0e8f2341b6a0f80654c55d0753d420aa306c97b5234c3a47f7e4ccfb6a695b2e`,
+  source `kvinwang/dcap-qvl-webpki`), a fork of `rustls-webpki` that does the
+  X.509 path building and CRL checks.
+* **Intel SGX Root CA:** `src/intel_sgx_root_ca.der`, sha256
+  `44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`, from
+  `https://certificates.trustedservices.intel.com/Intel_SGX_Provisioning_Certification_RootCA.cer`.
+
+```bash
+curl -sSL https://crates.io/api/v1/crates/dcap-qvl/0.7.1/download | sha256sum
+curl -sSL https://crates.io/api/v1/crates/dcap-qvl/0.7.1/download | tar xzO \
+  dcap-qvl-0.7.1/.cargo_vcs_info.json
+sha256sum src/intel_sgx_root_ca.der
+```
+
+Not done: a line-by-line audit of `dcap-qvl` or `dcap-qvl-webpki`, and a diff
+of the crates.io tarball against the tagged tree. The tests in
+`tests/tdx_dcap_captures.rs` show that each tampered input fails for its own
+reason through this crate.
+
 ## Test vectors
 
 `tests/` freezes the live-gateway capture (a real SNP report + its VCEK from
 AMD KDS) plus corrupted variants (tampered nonce, tampered keyset, tampered
 registers) proving each check **fails closed**. `cargo test` runs them
 offline against frozen fixtures — no network needed at test time.
+
+`tests/fixtures/tdx/` holds three real TDX backend captures from two machines
+and the Intel collateral fetched for them; `SOURCES.md` there records every
+source and checksum. `tests/tdx_dcap_captures.rs`, `tests/tdx_dcap_verdict.rs`
+and `tests/cli_tdx_identity.rs` verify them and show that a flipped quote byte,
+a wrong nonce, altered InitData, an altered event log, a PCK chain spliced in
+from the other machine, tampered TCB info, QE identity, CRLs and root, a DEBUG
+attribute and a missing keyset each fail for their own reason.
 
 ## Related
 

@@ -34,9 +34,13 @@
 //!   7. **Machine identity (Intel TDX `PIID`)** — a versioned
 //!      (`kubetee.tdx-instance-identities/1`) per-record allowlist, evaluated
 //!      only after registry history/signature authentication and active
-//!      measurement selection. It consumes typed metadata from the caller's
-//!      already-successful Intel TDX/PCK verification path, never raw relay
-//!      claims or a boolean verification label.
+//!      measurement selection. It consumes the result of an Intel TDX/PCK
+//!      verification, never raw relay claims or a boolean verification label:
+//!      the built-in DCAP path ([`tdx_dcap`], collateral from a file or from
+//!      Intel PCS via [`intel_pcs`]) or the caller's own verifier.
+//!   8. **TDX quote (Intel DCAP)** and its **evidence binding** — when Intel
+//!      collateral is supplied, the relayed quote is verified to the pinned
+//!      Intel SGX Root CA and the evidence node is bound to it.
 //!
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass.
@@ -45,9 +49,11 @@ pub mod binding;
 pub mod ear;
 pub mod envelope;
 pub mod exported_authenticator;
+pub mod intel_pcs;
 pub mod kds;
 pub mod registry;
 pub mod snp;
+pub mod tdx_dcap;
 pub mod tdx_identity;
 
 pub use binding::{
@@ -91,6 +97,19 @@ impl Verdict {
     }
 }
 
+/// Input of the built-in Intel DCAP path for a relayed TDX backend quote.
+pub struct TdxDcapInput<'a> {
+    /// Intel collateral, from Intel PCS or from a file. Its origin does not
+    /// matter: every document is checked against the pinned Intel root.
+    pub collateral: &'a tdx_dcap::IntelQuoteCollateral,
+    /// Accepted TCB statuses (`UpToDate` only by default).
+    pub policy: &'a tdx_dcap::TdxQuotePolicy,
+    /// The nonce the backend evidence was minted for, 64 hex characters.
+    /// `None` means the envelope's own nonce. Set it when the backend
+    /// evidence was taken from another request than the SNP envelope.
+    pub nonce_hex: Option<&'a str>,
+}
+
 pub struct VerifyInput<'a> {
     /// Optional externally pinned Attestation Service EAR verification policy.
     /// Required whenever raw.appraisal.ear_token is present.
@@ -114,6 +133,13 @@ pub struct VerifyInput<'a> {
     /// A TDX identity policy always fails closed when this is absent; optional
     /// policy relaxes only a verified Processor CA's legitimate PIID absence.
     pub tdx_collateral: Option<&'a VerifiedTdxCollateral>,
+    /// Intel collateral for the relayed TDX quote. When `Some`, `verify()`
+    /// runs the Intel DCAP checks on the relayed quote itself
+    /// ([`tdx_dcap::verify_tdx_quote`]) and binds the evidence node to it, and
+    /// the result feeds the machine-identity match unless `tdx_collateral`
+    /// is also given. `None` leaves the TDX path as it was: a record without
+    /// `machine_identity` is UNPINNED, one with it fails closed.
+    pub tdx_dcap: Option<&'a TdxDcapInput<'a>>,
     /// Optional additional served registry revisions (ascending or unordered).
     /// When `Some`, the whole run is verified as one chain-linked history;
     /// when `None`, `registry` is verified as a single revision against its own
@@ -188,6 +214,62 @@ fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch, authenticate
              launch_measurement+host_data+report_version",
             reference_source(authenticated)
         ),
+    }
+}
+
+/// Run the Intel DCAP checks on a relayed TDX quote and bind the evidence
+/// node to it, reporting one line per step.
+fn verify_tdx_relay(
+    node: &serde_json::Value,
+    dcap: &TdxDcapInput<'_>,
+    envelope: &Envelope,
+    now: &str,
+    lines: &mut Vec<String>,
+) -> Result<tdx_dcap::VerifiedTdxQuote, ()> {
+    let fail = |lines: &mut Vec<String>, message: String| {
+        lines.push(format!("FAIL {message}"));
+        Err(())
+    };
+    let now_unix =
+        match time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339) {
+            Ok(now) if now.unix_timestamp() >= 0 => now.unix_timestamp() as u64,
+            _ => {
+                return fail(
+                    lines,
+                    format!("tdx-quote: verification time {now:?} is not RFC 3339"),
+                );
+            }
+        };
+    let verified = match tdx_dcap::relayed_quote(node).and_then(|raw_quote| {
+        tdx_dcap::verify_tdx_quote(&raw_quote, dcap.collateral, now_unix, dcap.policy)
+    }) {
+        Ok(verified) => verified,
+        Err(e) => return fail(lines, format!("tdx-quote: {e}")),
+    };
+    let advisories = if verified.advisory_ids.is_empty() {
+        "-".to_string()
+    } else {
+        verified.advisory_ids.join(",")
+    };
+    lines.push(format!(
+        "PASS tdx-quote intel-dcap pinned-root+crls+pck-chain+qe-report+quote-signature+tcb-info+qe-identity \
+         tcb_status={} advisories={advisories} fmspc={} td_attributes={} (no DEBUG) trailing_zero_bytes={}",
+        verified.tcb_status,
+        verified.fmspc,
+        hex::encode(verified.td_attributes),
+        verified.zero_padding
+    ));
+    let nonce = dcap.nonce_hex.unwrap_or(&envelope.nonce);
+    match tdx_dcap::verify_tdx_evidence_binding(node, &verified, nonce) {
+        Ok(()) => {
+            lines.push(
+                "PASS tdx-evidence-binding report_data = SHA-256(statement)||nonce; keyset_digest; \
+                 event log replays RTMR0-3; relayed registers equal the quote"
+                    .to_string(),
+            );
+            Ok(verified)
+        }
+        Err(e) => fail(lines, format!("tdx-evidence-binding: {e}")),
     }
 }
 
@@ -455,6 +537,19 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         },
     }
 
+    // (4c) Intel DCAP on a relayed TDX backend quote, when the caller supplied
+    // Intel collateral. `Ok` only when the quote verified AND the evidence
+    // node is bound to it (nonce, keyset, event log, relayed registers).
+    let tdx_node = tdx_evidence_node(input.raw);
+    let tdx_dcap_result: Option<Result<tdx_dcap::VerifiedTdxQuote, ()>> =
+        input.tdx_dcap.map(|dcap| match &tdx_node {
+            None => {
+                lines.push("SKIP tdx-quote (no TDX backend relay in this envelope)".to_string());
+                Err(())
+            }
+            Some(node) => verify_tdx_relay(node, dcap, input.envelope, &now, &mut lines),
+        });
+
     if let Some(registry) = input.registry {
         // (3.5) Anti-rollback: chain + monotonic floor (Phase 6 §3.2). Runs for
         // ANY supplied registry, before its records are used for matching — and
@@ -544,7 +639,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         // The registry's `records[]` are TDX BACKEND registers. A pure SNP
         // gateway envelope has none -- the SNP measurement match above is the
         // right check. Skip (do not false-FAIL) when no TDX relay is present.
-        match &tdx_evidence_node(input.raw) {
+        match &tdx_node {
             None => {
                 lines.push(
                     "SKIP registry-match (no TDX backend relay in this SNP envelope)".to_string(),
@@ -573,8 +668,21 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                             lines.push(
                                 "SKIP tdx-machine-identity registry-unauthenticated".to_string(),
                             );
+                        } else if identity_present
+                            && input.tdx_collateral.is_none()
+                            && matches!(tdx_dcap_result, Some(Err(())))
+                        {
+                            // The FAIL tdx-quote / tdx-evidence-binding line
+                            // above already fails the verdict; no identity
+                            // decision is derived from an unverified quote.
+                            lines
+                                .push("SKIP tdx-machine-identity tdx-quote-unverified".to_string());
                         } else {
-                            match match_tdx_machine_identity(&record, tdx_ev, input.tdx_collateral) {
+                            let collateral = input.tdx_collateral.or(tdx_dcap_result
+                                .as_ref()
+                                .and_then(|result| result.as_ref().ok())
+                                .map(tdx_dcap::VerifiedTdxQuote::collateral));
+                            match match_tdx_machine_identity(&record, tdx_ev, collateral) {
                                 Ok(TdxIdentityMatch::Pinned {
                                     platform_instance_id,
                                 }) => lines.push(format!(

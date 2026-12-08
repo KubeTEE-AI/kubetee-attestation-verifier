@@ -30,6 +30,7 @@ fn report(env: &kv::Envelope, leaf: Option<&[u8]>, require_guest_tls_key: bool) 
         snp_reference: None,
         registry: None,
         tdx_collateral: None,
+        tdx_dcap: None,
         registry_history: None,
         min_revision: None,
         min_reference_version: None,

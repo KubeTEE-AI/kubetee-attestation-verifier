@@ -285,9 +285,14 @@ fn signed_identity_schema_and_capture_must_be_valid_and_match_collateral() {
         ("source", json!("host-label")),
         ("pck_ca", json!("processor-ca")),
         ("quote_sha256", json!("sha256:not-a-digest")),
+        ("quote_sha256", json!("")),
         (
             "quote_sha256",
-            json!("sha256:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"),
+            json!("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"),
+        ),
+        (
+            "quote_sha256",
+            json!("sha256:FFEEDDCCBBAA99887766554433221100FFEEDDCCBBAA99887766554433221100"),
         ),
         ("verifier", json!("intel-trust-authority")),
     ] {
@@ -307,6 +312,28 @@ fn signed_identity_schema_and_capture_must_be_valid_and_match_collateral() {
         accepted.is_empty(),
         "invalid or unrelated capture metadata must not match: {accepted:?}"
     );
+}
+
+/// `capture.quote_sha256` names the quote the publisher read the PIID from.
+/// It is provenance: a later quote from the same machine has another digest
+/// and must still match, by its PIID.
+#[test]
+fn capture_quote_digest_is_provenance_and_does_not_gate_a_fresh_quote() {
+    let mut other_capture = identity("required", "platform-ca", json!([active(PIID)]), json!([]));
+    other_capture["capture"]["quote_sha256"] =
+        json!("sha256:ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100");
+    assert_eq!(
+        match_identity(&record(other_capture.clone()), Some(&verified_platform()))
+            .expect("a listed PIID passes whatever quote the record was captured from"),
+        kv::TdxIdentityMatch::Pinned {
+            platform_instance_id: PIID.to_string()
+        }
+    );
+    // The PIID is still what decides.
+    other_capture["active"] = json!([active("ffeeddccbbaa99887766554433221100")]);
+    let error = match_identity(&record(other_capture), Some(&verified_platform()))
+        .expect_err("an unlisted PIID fails");
+    assert!(error.to_string().contains("no match in active allowlist"));
 }
 
 #[test]

@@ -138,6 +138,7 @@ fn v2_step5_dispatch_requires_key_possession() {
         snp_reference: None,
         registry: None,
         tdx_collateral: None,
+        tdx_dcap: None,
         registry_history: None,
         min_revision: None,
         min_reference_version: None,
