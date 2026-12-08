@@ -104,19 +104,49 @@ enum Cmd {
         #[arg(long)]
         now_iso: Option<String>,
         /// Fetch ARK/ASK/VCEK from AMD KDS (default). `--kds=false` skips it and
-        /// uses the envelope's own cert_chain (or --ark/--ask/--vcek).
+        /// uses the envelope's own cert_chain (or --ark/--ask/--vcek). AMD KDS
+        /// does not serve VLEK certificates to verifiers, so a VLEK-signed
+        /// report always uses the envelope's chain (or --ark/--asvk/--vlek).
+        /// This flag does not cover the CRL: see --amd-crl.
         #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1)]
         kds: bool,
-        /// Offline VCEK PEM file (skips KDS).
-        #[arg(long)]
+        /// Offline leaf PEM file: the VCEK, or the VLEK (alias --vlek). Skips KDS.
+        #[arg(long, alias = "vlek")]
         vcek: Option<PathBuf>,
         #[arg(long)]
         ark: Option<PathBuf>,
-        #[arg(long)]
+        /// Offline intermediate PEM file: the ASK, or the ASVK (alias --asvk).
+        #[arg(long, alias = "asvk")]
         ask: Option<PathBuf>,
+        /// AMD signing keys to accept (repeatable or comma-separated): vcek,
+        /// vlek. Default: vcek only, so a VLEK-signed report FAILS unless
+        /// you opt in with `--accept-signing-key vcek,vlek`.
+        #[arg(long = "accept-signing-key", value_enum, value_delimiter = ',', default_values_t = [SigningKeyArg::Vcek])]
+        accept_signing_key: Vec<SigningKeyArg>,
+        /// AMD product CRL file (DER, or PEM `X509 CRL`) for offline use, as
+        /// served at https://kdsintf.amd.com/{vcek,vlek}/v1/{product}/crl.
+        /// Without it the CRL is fetched from AMD KDS; if that fails the
+        /// `amd-revocation` check FAILS. It is never skipped.
+        #[arg(long)]
+        amd_crl: Option<PathBuf>,
     },
     /// Print the report's KDS query + the 672-byte signed body (diagnostics).
     Inspect { evidence: PathBuf },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SigningKeyArg {
+    Vcek,
+    Vlek,
+}
+
+impl std::fmt::Display for SigningKeyArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SigningKeyArg::Vcek => "vcek",
+            SigningKeyArg::Vlek => "vlek",
+        })
+    }
 }
 
 fn read(path: &PathBuf) -> String {
@@ -147,6 +177,10 @@ fn main() {
                 r.cpuid_mod_id.unwrap_or(0)
             );
             println!("AMD KDS product:    {product}");
+            match kv::report_signing_key(r) {
+                Ok(key) => println!("signing key:        {key}"),
+                Err(e) => println!("signing key:        <{e}>"),
+            }
             println!("chip_id:            {}", hex::encode(r.chip_id));
             println!(
                 "reported_tcb:       bl={} tee={} snp={} ucode={:?}",
@@ -186,6 +220,8 @@ fn main() {
             vcek,
             ark,
             ask,
+            accept_signing_key,
+            amd_crl,
         } => {
             let raw: serde_json::Value =
                 serde_json::from_str(&read(&evidence)).unwrap_or_else(|e| {
@@ -193,6 +229,11 @@ fn main() {
                     std::process::exit(2);
                 });
             let env = parse_or_exit(&raw.to_string());
+            let accepted = kv::AcceptedSigningKeys {
+                vcek: accept_signing_key.contains(&SigningKeyArg::Vcek),
+                vlek: accept_signing_key.contains(&SigningKeyArg::Vlek),
+            };
+            let report_key = kv::report_signing_key(&env.snp).ok();
 
             // (1) Chain: explicit PEMs > AMD KDS > the envelope's own cert_chain
             // (self-contained, gateway 1.110.2-kubetee.6). An empty/partial
@@ -201,6 +242,11 @@ fn main() {
                 let ark_p = ark.expect("--ark required with --vcek");
                 let ask_p = ask.expect("--ask required with --vcek");
                 Some((read(&ark_p), read(&ask_p), read(&vk)))
+            } else if use_kds && report_key == Some(kv::AmdSigningKey::Vlek) {
+                eprintln!(
+                    "note: AMD KDS does not serve VLEK certificates to verifiers; using the envelope's own cert_chain"
+                );
+                None
             } else if use_kds {
                 let product = kv::kds_product(
                     env.snp.cpuid_fam_id.unwrap_or(0),
@@ -280,6 +326,38 @@ fn main() {
                 )
             };
 
+            // AMD revocation: an operator-supplied CRL file, else AMD KDS. A
+            // CRL that cannot be obtained makes amd-revocation FAIL (never a
+            // skip). The CRL is the product's, for the report's key type; the
+            // verifier then requires its issuer to be the pinned ARK.
+            let crl_bytes: Result<Vec<u8>, String> = match &amd_crl {
+                Some(path) => std::fs::read(path)
+                    .map_err(|e| format!("cannot read --amd-crl {}: {e}", path.display()))
+                    .and_then(|bytes| {
+                        kv::revocation::crl_der_from_file_bytes(&bytes)
+                            .map_err(|e| format!("--amd-crl {}: {e}", path.display()))
+                    }),
+                None => match report_key {
+                    Some(key) if accepted.accepts(key) => kv::kds_product(
+                        env.snp.cpuid_fam_id.unwrap_or(0),
+                        env.snp.cpuid_mod_id.unwrap_or(0),
+                    )
+                    .map_err(|e| e.to_string())
+                    .and_then(|product| {
+                        kv::kds::fetch_crl(key, product).map_err(|e| {
+                            format!(
+                                "AMD KDS CRL fetch failed ({e}); supply --amd-crl FILE for offline use"
+                            )
+                        })
+                    }),
+                    _ => Err("not fetched: the report's signing key is not accepted".to_string()),
+                },
+            };
+            let amd_crl_input = match &crl_bytes {
+                Ok(der) => kv::AmdCrlInput::Der(der),
+                Err(reason) => kv::AmdCrlInput::Unavailable(reason),
+            };
+
             let input = kv::VerifyInput {
                 ear_policy: ear_policy.as_ref(),
                 raw: &raw,
@@ -287,6 +365,8 @@ fn main() {
                 ark_pem,
                 ask_pem,
                 vcek_pem,
+                accepted_signing_keys: accepted,
+                amd_crl: amd_crl_input,
                 snp_reference: reference_doc.as_ref(),
                 registry: registry_doc.as_ref(),
                 tdx_collateral: None,

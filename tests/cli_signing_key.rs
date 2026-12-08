@@ -102,6 +102,11 @@ fn verifier_command(reference_path: &str) -> Command {
         "--evidence",
         &fixture_path("live_evidence_v11.json"),
         "--kds=false",
+        "--amd-crl",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/amd/crl_genoa.der"
+        ),
         "--ark",
         &fixture_path("ark.pem"),
         "--ask",

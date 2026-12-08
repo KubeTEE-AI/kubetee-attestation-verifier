@@ -85,6 +85,8 @@ fn verify(
         ark_pem: Some(ARK),
         ask_pem: Some(ASK),
         vcek_pem: Some(VCEK),
+        accepted_signing_keys: Default::default(),
+        amd_crl: kv::AmdCrlInput::Der(include_bytes!("fixtures/amd/crl_genoa.der")),
         snp_reference: Some(reference),
         registry: None,
         tdx_collateral: None,
@@ -283,6 +285,11 @@ fn cli_min_reference_version_rejects_an_older_signed_reference() {
             .args([
                 "verify",
                 "--kds=false",
+                "--amd-crl",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/amd/crl_genoa.der"
+                ),
                 "--now-iso",
                 NOW,
                 "--signing-key",

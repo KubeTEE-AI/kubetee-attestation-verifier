@@ -161,6 +161,8 @@ fn verify_with_key(reference: Value, key_mode: Key) -> String {
         ark_pem: Some(ARK),
         ask_pem: Some(ASK),
         vcek_pem: Some(VCEK),
+        accepted_signing_keys: Default::default(),
+        amd_crl: kv::AmdCrlInput::Der(include_bytes!("fixtures/amd/crl_genoa.der")),
         snp_reference: Some(&reference),
         registry: None,
         tdx_collateral: None,

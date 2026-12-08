@@ -30,6 +30,144 @@ pub enum SnpError {
     Sev(String),
     #[error("VCEK certificate does not certify this report: {0}")]
     VcekMismatch(String),
+    #[error("VLEK certificate does not certify this report: {0}")]
+    VlekMismatch(String),
+    #[error("report signing key: {0}")]
+    SigningKey(String),
+    #[error("report is signed by the {key}; accepted signing keys: {accepted} (fail-closed)")]
+    SigningKeyNotAccepted {
+        key: AmdSigningKey,
+        accepted: AcceptedSigningKeys,
+    },
+    #[error("AMD endorsement chain: {0}")]
+    Endorsement(String),
+    #[error("certificate validity: {0}")]
+    Validity(String),
+}
+
+/// The AMD key that signed an SNP report: SNP ABI (56860 rev 1.60) Table 27,
+/// `ATTESTATION_REPORT` offset 48h bits 4:2 `SIGNING_KEY`
+/// (0 = VCEK, 1 = VLEK, 2 = chip-secret VCEK, 3-6 reserved, 7 = none).
+/// Only the two keys AMD's KDS certifies are representable here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmdSigningKey {
+    /// Versioned Chip Endorsement Key: ARK -> ASK -> VCEK (AMD 57230).
+    Vcek,
+    /// Versioned Loaded Endorsement Key: ARK -> ASVK -> VLEK (AMD 58369).
+    Vlek,
+}
+
+impl AmdSigningKey {
+    pub fn name(self) -> &'static str {
+        match self {
+            AmdSigningKey::Vcek => "VCEK",
+            AmdSigningKey::Vlek => "VLEK",
+        }
+    }
+    /// The intermediate CA that issues this key's certificates.
+    pub fn intermediate(self) -> &'static str {
+        match self {
+            AmdSigningKey::Vcek => "ASK",
+            AmdSigningKey::Vlek => "ASVK",
+        }
+    }
+    /// The KDS path segment (`/vcek/v1/...` or `/vlek/v1/...`).
+    pub fn kds_path(self) -> &'static str {
+        match self {
+            AmdSigningKey::Vcek => "vcek",
+            AmdSigningKey::Vlek => "vlek",
+        }
+    }
+}
+
+impl std::fmt::Display for AmdSigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Which AMD signing keys a caller accepts. The default is VCEK only, so a
+/// caller accepts VLEK-signed evidence only by asking for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptedSigningKeys {
+    pub vcek: bool,
+    pub vlek: bool,
+}
+
+impl Default for AcceptedSigningKeys {
+    fn default() -> Self {
+        Self::VCEK_ONLY
+    }
+}
+
+impl AcceptedSigningKeys {
+    pub const VCEK_ONLY: Self = Self {
+        vcek: true,
+        vlek: false,
+    };
+    pub const VCEK_AND_VLEK: Self = Self {
+        vcek: true,
+        vlek: true,
+    };
+    pub const VLEK_ONLY: Self = Self {
+        vcek: false,
+        vlek: true,
+    };
+    pub fn accepts(self, key: AmdSigningKey) -> bool {
+        match key {
+            AmdSigningKey::Vcek => self.vcek,
+            AmdSigningKey::Vlek => self.vlek,
+        }
+    }
+}
+
+impl std::fmt::Display for AcceptedSigningKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.vcek, self.vlek) {
+            (true, true) => f.write_str("VCEK, VLEK"),
+            (true, false) => f.write_str("VCEK"),
+            (false, true) => f.write_str("VLEK"),
+            (false, false) => f.write_str("none"),
+        }
+    }
+}
+
+/// Decode the report's `KEY_INFO` (56860 rev 1.60 Table 27, offset 48h).
+///
+/// Fail-closed: reserved bits 31:7 and 5 must be zero, `MASK_CHIP_KEY`
+/// (bit 1) must be clear (when set, the firmware writes zeroes instead of a
+/// signature), and `SIGNING_KEY` must be VCEK (0) or VLEK (1). A chip-secret
+/// VCEK (2) is refused: its certificate chain comes from the SNP ABI
+/// (`SNP_CSVCEK_CERT`, a DICE chain), not from AMD's KDS, and this verifier
+/// does not implement it. 7 (none) and the reserved values 3-6 are refused.
+/// Bit 6 (`EXTENDED_NEEDED`, new in ABI 1.60) only tells the guest an
+/// extended report exists; it does not change the signature and is not read.
+pub fn report_signing_key(r: &SnpReport) -> Result<AmdSigningKey, SnpError> {
+    let info = r.key_info;
+    if info & !0x7f != 0 || info & 0x20 != 0 {
+        return Err(SnpError::SigningKey(format!(
+            "key_info 0x{info:08x} sets reserved bits"
+        )));
+    }
+    if info & 0x2 != 0 {
+        return Err(SnpError::SigningKey(
+            "MASK_CHIP_KEY is set: the report is not signed".to_string(),
+        ));
+    }
+    match (info >> 2) & 0x7 {
+        0 => Ok(AmdSigningKey::Vcek),
+        1 => Ok(AmdSigningKey::Vlek),
+        2 => Err(SnpError::SigningKey(
+            "chip-secret VCEK (SIGNING_KEY 2) is not supported: its chain is not served by AMD KDS"
+                .to_string(),
+        )),
+        7 => Err(SnpError::SigningKey(
+            "SIGNING_KEY 7: the report names no signing key".to_string(),
+        )),
+        other => Err(SnpError::SigningKey(format!(
+            "SIGNING_KEY {other} is reserved"
+        ))),
+    }
 }
 
 fn to_tcb(t: Tcb) -> TcbVersion {
@@ -45,7 +183,7 @@ fn to_tcb(t: Tcb) -> TcbVersion {
 /// ARK to `sev`'s built-in AMD root certificates (the single source of truth,
 /// so the anchors cannot drift between crates) makes the chain genuinely
 /// traceable to AMD. Returns the matched generation name.
-fn pin_ark(ark: &Certificate) -> Result<&'static str, SnpError> {
+fn pin_ark(ark: &Certificate) -> Result<(&'static str, Vec<u8>), SnpError> {
     let served = ark
         .to_der()
         .map_err(|e| SnpError::Cert(format!("served ARK DER: {e}")))?;
@@ -61,7 +199,7 @@ fn pin_ark(ark: &Certificate) -> Result<&'static str, SnpError> {
             .to_der()
             .map_err(|e| SnpError::Cert(format!("builtin {name} ARK DER: {e}")))?;
         if served == root_der {
-            return Ok(name);
+            return Ok((name, root_der));
         }
     }
     Err(SnpError::UntrustedRoot(
@@ -158,20 +296,163 @@ pub fn verify_report_signature(chain: &Chain, report: &AttestationReport) -> Res
     Ok(())
 }
 
-/// Full SNP check: chain + report signature. Returns the *live* report fields
-/// for downstream binding/measurement checks.
+/// Full SNP check over a VCEK chain: chain + report signature, accepting a
+/// VCEK-signed report only, at the current wall-clock time. Kept for callers
+/// of the original API; [`verify_snp_endorsed`] is the general form.
 pub fn verify_snp(
     r: &SnpReport,
     ark_pem: &str,
     ask_pem: &str,
     vcek_pem: &str,
 ) -> Result<(), SnpError> {
-    let chain = build_chain(ark_pem, ask_pem, vcek_pem)?;
-    verify_chain(&chain)?;
-    verify_vcek_binds_report(vcek_pem, r)?;
+    verify_snp_endorsed(
+        r,
+        ark_pem,
+        ask_pem,
+        vcek_pem,
+        AcceptedSigningKeys::VCEK_ONLY,
+        crate::revocation::unix_seconds(std::time::SystemTime::now()),
+    )
+    .map(|_| ())
+}
+
+/// What a verified SNP report was endorsed by. Carries what the revocation
+/// check needs (the pinned ARK and the serial numbers of the certificates the
+/// ARK issued) and what the verdict reports.
+#[derive(Debug, Clone)]
+pub struct SnpVerified {
+    /// The key that signed the report (from `KEY_INFO`, matched by the chain).
+    pub signing_key: AmdSigningKey,
+    /// The AMD product of the pinned ARK (`Milan`, `Genoa`, `Turin`).
+    pub product: &'static str,
+    /// DER of the pinned (built-in) ARK.
+    pub ark_der: Vec<u8>,
+    /// Serial number (DER INTEGER content bytes) of the ARK.
+    pub ark_serial: Vec<u8>,
+    /// Serial number of the intermediate (ASK or ASVK).
+    pub intermediate_serial: Vec<u8>,
+    /// The VLEK certificate's `csp_id` (OID 1.3.6.1.4.1.3704.1.5); None for VCEK.
+    pub csp_id: Option<String>,
+}
+
+fn parse_x509(pem: &str, name: &str) -> Result<x509_cert::Certificate, SnpError> {
+    use x509_cert::der::DecodePem as _;
+    x509_cert::Certificate::from_pem(pem.as_bytes())
+        .map_err(|e| SnpError::Cert(format!("{name}: {e}")))
+}
+
+fn common_name(name: &x509_cert::name::Name, role: &str) -> Result<String, SnpError> {
+    let mut cns = name.iter().filter(|atv| atv.oid.to_string() == "2.5.4.3");
+    match (cns.next(), cns.next()) {
+        (Some(atv), None) => x509_cert::ext::pkix::name::DirectoryString::try_from(&atv.value)
+            .map(|d| d.value().into_owned())
+            .map_err(|e| SnpError::Endorsement(format!("{role} CN: {e}"))),
+        _ => Err(SnpError::Endorsement(format!(
+            "{role} subject does not carry exactly one CN"
+        ))),
+    }
+}
+
+/// RFC 5280 §4.1.2.5: the verification time must lie within
+/// `notBefore..=notAfter`. AMD backdates VCEK/VLEK `notBefore` one day for
+/// clock skew (57230 Table 9, 58369 Table 8), so no extra tolerance is added.
+fn check_validity(cert: &x509_cert::Certificate, role: &str, now: u64) -> Result<(), SnpError> {
+    let validity = cert.tbs_certificate().validity();
+    let not_before = validity.not_before.to_unix_duration().as_secs();
+    let not_after = validity.not_after.to_unix_duration().as_secs();
+    if now < not_before {
+        return Err(SnpError::Validity(format!(
+            "{role} is not valid before {} (verification time {now})",
+            validity.not_before
+        )));
+    }
+    if now > not_after {
+        return Err(SnpError::Validity(format!(
+            "{role} expired at {} (verification time {now})",
+            validity.not_after
+        )));
+    }
+    Ok(())
+}
+
+/// Verify an SNP report against an explicit ARK -> intermediate -> leaf chain
+/// (PEM), at verification time `now` (Unix seconds).
+///
+/// Fail-closed order:
+/// 1. `KEY_INFO` names a VCEK or VLEK ([`report_signing_key`]), and the
+///    caller accepts that key type.
+/// 2. The ARK is a built-in AMD root ([`pin_ark`]).
+/// 3. The intermediate and leaf CNs are those AMD issues for that key type
+///    and product (`SEV-{product}` / `SEV-VCEK`, or `SEV-VLEK-{product}` /
+///    `SEV-VLEK`), so an ASVK cannot stand in for an ASK or a VLEK for a
+///    VCEK (both intermediates are signed by the same ARK).
+/// 4. All three certificates are within their validity period at `now`.
+/// 5. ARK self-signed, ARK signs the intermediate, the intermediate signs the
+///    leaf (`sev`).
+/// 6. The leaf certifies this report: [`verify_vcek_binds_report`] or
+///    [`verify_vlek_binds_report`].
+/// 7. The report signature verifies under the leaf.
+pub fn verify_snp_endorsed(
+    r: &SnpReport,
+    ark_pem: &str,
+    intermediate_pem: &str,
+    leaf_pem: &str,
+    accepted: AcceptedSigningKeys,
+    now: u64,
+) -> Result<SnpVerified, SnpError> {
+    let key = report_signing_key(r)?;
+    if !accepted.accepts(key) {
+        return Err(SnpError::SigningKeyNotAccepted { key, accepted });
+    }
+    let chain = build_chain(ark_pem, intermediate_pem, leaf_pem)?;
+    let (product, ark_der) = pin_ark(&chain.ca.ark)?;
+    let ark = parse_x509(ark_pem, "ARK")?;
+    let intermediate = parse_x509(intermediate_pem, key.intermediate())?;
+    let leaf = parse_x509(leaf_pem, key.name())?;
+    let (want_intermediate, want_leaf) = match key {
+        AmdSigningKey::Vcek => (format!("SEV-{product}"), "SEV-VCEK"),
+        AmdSigningKey::Vlek => (format!("SEV-VLEK-{product}"), "SEV-VLEK"),
+    };
+    let intermediate_cn =
+        common_name(intermediate.tbs_certificate().subject(), key.intermediate())?;
+    if intermediate_cn != want_intermediate {
+        return Err(SnpError::Endorsement(format!(
+            "{} CN {intermediate_cn:?} is not {want_intermediate:?}: a {key}-signed report needs the {product} {}",
+            key.intermediate(),
+            key.intermediate()
+        )));
+    }
+    let leaf_cn = common_name(leaf.tbs_certificate().subject(), key.name())?;
+    if leaf_cn != want_leaf {
+        return Err(SnpError::Endorsement(format!(
+            "leaf CN {leaf_cn:?} is not {want_leaf:?}: the report's KEY_INFO names the {key}"
+        )));
+    }
+    check_validity(&ark, "ARK", now)?;
+    check_validity(&intermediate, key.intermediate(), now)?;
+    check_validity(&leaf, key.name(), now)?;
+    chain.verify().map_err(|_| SnpError::ChainInvalid)?;
+    let csp_id = match key {
+        AmdSigningKey::Vcek => {
+            verify_vcek_binds_report(leaf_pem, r)?;
+            None
+        }
+        AmdSigningKey::Vlek => Some(verify_vlek_binds_report(leaf_pem, r, product)?),
+    };
     let report = to_report(r)?;
     verify_report_signature(&chain, &report)?;
-    Ok(())
+    Ok(SnpVerified {
+        signing_key: key,
+        product,
+        ark_der,
+        ark_serial: ark.tbs_certificate().serial_number().as_bytes().to_vec(),
+        intermediate_serial: intermediate
+            .tbs_certificate()
+            .serial_number()
+            .as_bytes()
+            .to_vec(),
+        csp_id,
+    })
 }
 
 // AMD VCEK certificate extensions (VCEK specification, "Certificate Extensions").
@@ -291,63 +572,292 @@ pub fn verify_vcek_binds_report(vcek_pem: &str, r: &SnpReport) -> Result<(), Snp
     Ok(())
 }
 
-/// Derive (ARK, ASK, VCEK) PEMs **from the envelope's own `cert_chain`**
-/// (self-contained — no AMD KDS needed). The gateway `1.110.2-kubetee.6`
-/// cert_chain is `[VCEK, ASK, ARK]`. Fail closed if any leg is absent or
-/// unparseable: an empty / partial chain is NOT a pass (it is exactly the
-/// pre-`.6` gap this verifier must not paper over).
-pub fn chain_from_envelope(
-    cert_chain: &[crate::envelope::CertEntry],
-) -> Result<(String, String, String), SnpError> {
-    let mut vcek = String::new();
-    let mut ask = String::new();
-    let mut ark = String::new();
-    let mut vcek_n = 0;
-    let mut ask_n = 0;
-    let mut ark_n = 0;
-    for e in cert_chain {
-        let t = e.cert_type.trim().to_ascii_uppercase();
-        match t.as_str() {
-            "VCEK" => {
-                vcek = e.pem();
-                vcek_n += 1;
-            }
-            "ASK" => {
-                ask = e.pem();
-                ask_n += 1;
-            }
-            "ARK" => {
-                ark = e.pem();
-                ark_n += 1;
-            }
-            _ => {}
+// AMD VLEK certificate extensions (AMD 58369 rev 0.10, Table 9).
+const OID_STRUCT_VERSION: &str = "1.3.6.1.4.1.3704.1.1";
+const OID_PRODUCT_NAME: &str = "1.3.6.1.4.1.3704.1.2";
+const OID_SPL_PLACEHOLDERS: [&str; 4] = [
+    "1.3.6.1.4.1.3704.1.3.4",
+    "1.3.6.1.4.1.3704.1.3.5",
+    "1.3.6.1.4.1.3704.1.3.6",
+    "1.3.6.1.4.1.3704.1.3.7",
+];
+const OID_CSP_ID: &str = "1.3.6.1.4.1.3704.1.5";
+
+/// Decode a DER IA5String extension value as printable ASCII.
+fn ia5(value: &[u8], name: &str) -> Result<String, SnpError> {
+    let bad = || SnpError::VlekMismatch(format!("VLEK {name} extension is not a DER IA5String"));
+    let (len, body) = match value {
+        [0x16, len, body @ ..] if *len < 0x80 => (*len as usize, body),
+        [0x16, 0x81, len, body @ ..] if *len >= 0x80 => (*len as usize, body),
+        _ => return Err(bad()),
+    };
+    if body.len() != len || body.is_empty() || !body.iter().all(|b| (0x20..0x7f).contains(b)) {
+        return Err(bad());
+    }
+    String::from_utf8(body.to_vec()).map_err(|_| bad())
+}
+
+/// Bind the VLEK certificate to the report it signs; returns its `csp_id`.
+///
+/// A VLEK is derived from a cloud provider's seed for one TCB, not from the
+/// chip (SNP ABI 56860 rev 1.60 §3.7; AMD 58369 Table 2), so its certificate names the
+/// TCB and the provider (`csp_id`) and carries no `hwID`. AMD defines the
+/// VLEK extensions for Milan and Genoa only, `structVersion = 0`
+/// (58369 rev 0.10, Tables 4 and 9). Fail-closed:
+/// * the product must be Milan or Genoa (no published VLEK layout for Turin
+///   or later), `structVersion` must be 0 and `productName` that product;
+/// * `blSPL`, `teeSPL`, `snpSPL` and `ucodeSPL` must equal the report's
+///   `reported_tcb`, the `spl_4..spl_7` placeholders must be 0 where present,
+///   and neither the certificate (`fmcSPL`) nor the report may carry an FMC SPL;
+/// * `hwID` must be absent and `csp_id` present.
+///
+/// A missing, duplicated or malformed extension fails closed.
+pub fn verify_vlek_binds_report(
+    vlek_pem: &str,
+    r: &SnpReport,
+    product: &str,
+) -> Result<String, SnpError> {
+    if !matches!(product, "Milan" | "Genoa") {
+        return Err(SnpError::VlekMismatch(format!(
+            "AMD defines VLEK certificates for Milan and Genoa only (58369 rev 0.10); {product} is not supported"
+        )));
+    }
+    let cert = parse_x509(vlek_pem, "VLEK")?;
+    let extensions = cert
+        .tbs_certificate()
+        .extensions()
+        .ok_or_else(|| SnpError::VlekMismatch("VLEK has no extensions".to_string()))?;
+    let find = |oid: &str| -> Result<Option<&[u8]>, SnpError> {
+        let mut found = extensions
+            .iter()
+            .filter(|ext| ext.extn_id.to_string() == oid);
+        match (found.next(), found.next()) {
+            (None, _) => Ok(None),
+            (Some(ext), None) => Ok(Some(ext.extn_value.as_bytes())),
+            (Some(_), Some(_)) => Err(SnpError::VlekMismatch(format!(
+                "VLEK carries extension {oid} more than once"
+            ))),
+        }
+    };
+    let required = |oid: &str, name: &str| -> Result<&[u8], SnpError> {
+        find(oid)?.ok_or_else(|| SnpError::VlekMismatch(format!("VLEK has no {name} extension")))
+    };
+    let spl = |oid: &str, name: &str| -> Result<u8, SnpError> {
+        vcek_spl(required(oid, name)?, name).map_err(|_| {
+            SnpError::VlekMismatch(format!(
+                "VLEK {name} extension is not a DER INTEGER 0..=255"
+            ))
+        })
+    };
+    if spl(OID_STRUCT_VERSION, "structVersion")? != 0 {
+        return Err(SnpError::VlekMismatch(
+            "VLEK structVersion is not 0 (the only layout AMD defines)".to_string(),
+        ));
+    }
+    let product_name = ia5(required(OID_PRODUCT_NAME, "productName")?, "productName")?;
+    if product_name != product && !product_name.starts_with(&format!("{product}-")) {
+        return Err(SnpError::VlekMismatch(format!(
+            "VLEK productName {product_name:?} is not {product}"
+        )));
+    }
+    let tcb = r.reported_tcb;
+    if tcb.fmc.is_some() || find(OID_FMC_SPL)?.is_some() {
+        return Err(SnpError::VlekMismatch(
+            "an FMC SPL has no place in a structVersion 0 VLEK binding".to_string(),
+        ));
+    }
+    let report_spl = |value: Option<u8>, name: &str| -> Result<u8, SnpError> {
+        value.ok_or_else(|| SnpError::VlekMismatch(format!("report reported_tcb has no {name}")))
+    };
+    let pairs = [
+        (
+            "blSPL",
+            spl(OID_BL_SPL, "blSPL")?,
+            report_spl(tcb.bootloader, "bootloader")?,
+        ),
+        ("teeSPL", spl(OID_TEE_SPL, "teeSPL")?, tcb.tee),
+        ("snpSPL", spl(OID_SNP_SPL, "snpSPL")?, tcb.snp),
+        (
+            "ucodeSPL",
+            spl(OID_UCODE_SPL, "ucodeSPL")?,
+            report_spl(tcb.microcode, "microcode")?,
+        ),
+    ];
+    for (name, certified, reported) in pairs {
+        if certified != reported {
+            return Err(SnpError::VlekMismatch(format!(
+                "VLEK {name} {certified} != report reported_tcb {reported}"
+            )));
         }
     }
-    // Legacy entries carry no cert_type — fall back to leaf-to-root order
-    // (the gateway serves VCEK, ASK, ARK).
-    if vcek_n == 0 && ask_n == 0 && ark_n == 0 && cert_chain.len() == 3 {
-        vcek = cert_chain[0].pem();
-        ask = cert_chain[1].pem();
-        ark = cert_chain[2].pem();
+    for oid in OID_SPL_PLACEHOLDERS {
+        if let Some(value) = find(oid)?
+            && vcek_spl(value, oid).ok() != Some(0)
+        {
+            return Err(SnpError::VlekMismatch(format!(
+                "VLEK placeholder SPL {oid} is not 0"
+            )));
+        }
     }
-    if vcek.is_empty() || ask.is_empty() || ark.is_empty() {
+    if find(OID_HW_ID)?.is_some() {
+        return Err(SnpError::VlekMismatch(
+            "VLEK carries a hwID: AMD's VLEK is not chip-bound (fail-closed)".to_string(),
+        ));
+    }
+    ia5(required(OID_CSP_ID, "csp_id")?, "csp_id")
+}
+
+/// The AMD certificates an envelope's own `cert_chain` carries, by role.
+#[derive(Debug, Clone)]
+pub struct EnvelopeEndorsement {
+    pub ark_pem: String,
+    /// The ASK (VCEK chain) or ASVK (VLEK chain).
+    pub intermediate_pem: String,
+    /// The VCEK or VLEK.
+    pub leaf_pem: String,
+    /// The leaf's `cert_type` label, when the entry carries one.
+    pub leaf_label: Option<AmdSigningKey>,
+}
+
+/// Sort the envelope's `cert_chain` into ARK, intermediate and leaf.
+///
+/// Labels (`cert_type`, case-insensitive): `VCEK` or `VLEK` for the leaf,
+/// `ASK` or `ASVK` for the intermediate (the GHCB certificate table carries
+/// a VLEK chain's ASVK under the ASK entry), `ARK`. Exactly one entry per
+/// role; a duplicate or unknown label fails closed, and the certificates'
+/// own CNs decide what they are in [`verify_snp_endorsed`]. A legacy
+/// three-entry chain without labels is read leaf-to-root.
+pub fn endorsement_from_envelope(
+    cert_chain: &[crate::envelope::CertEntry],
+) -> Result<EnvelopeEndorsement, SnpError> {
+    let labelled = cert_chain.iter().any(|e| !e.cert_type.trim().is_empty());
+    if !labelled {
+        if cert_chain.len() == 3 {
+            return Ok(EnvelopeEndorsement {
+                leaf_pem: cert_chain[0].pem(),
+                intermediate_pem: cert_chain[1].pem(),
+                ark_pem: cert_chain[2].pem(),
+                leaf_label: None,
+            });
+        }
         return Err(SnpError::Cert(format!(
-            "envelope cert_chain is not a complete VCEK/ASK/ARK (VCEK:{vcek_n} ASK:{ask_n} ARK:{ark_n}, {} entries)",
+            "envelope cert_chain is not a complete ARK/intermediate/leaf chain ({} unlabelled entries)",
             cert_chain.len()
         )));
     }
-    Ok((ark, ask, vcek))
+    let mut ark: Option<String> = None;
+    let mut intermediate: Option<String> = None;
+    let mut leaf: Option<(String, AmdSigningKey)> = None;
+    for e in cert_chain {
+        let label = e.cert_type.trim().to_ascii_uppercase();
+        let duplicate = || {
+            SnpError::Cert(format!(
+                "envelope cert_chain carries more than one {label} entry"
+            ))
+        };
+        match label.as_str() {
+            "ARK" => {
+                if ark.replace(e.pem()).is_some() {
+                    return Err(duplicate());
+                }
+            }
+            "ASK" | "ASVK" => {
+                if intermediate.replace(e.pem()).is_some() {
+                    return Err(SnpError::Cert(
+                        "envelope cert_chain carries more than one intermediate (ASK/ASVK)"
+                            .to_string(),
+                    ));
+                }
+            }
+            "VCEK" | "VLEK" => {
+                let key = if label == "VCEK" {
+                    AmdSigningKey::Vcek
+                } else {
+                    AmdSigningKey::Vlek
+                };
+                if leaf.replace((e.pem(), key)).is_some() {
+                    return Err(SnpError::Cert(
+                        "envelope cert_chain carries more than one leaf (VCEK/VLEK)".to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(SnpError::Cert(format!(
+                    "envelope cert_chain entry type {other:?} is not ARK, ASK, ASVK, VCEK or VLEK"
+                )));
+            }
+        }
+    }
+    match (ark, intermediate, leaf) {
+        (Some(ark_pem), Some(intermediate_pem), Some((leaf_pem, key))) => Ok(EnvelopeEndorsement {
+            ark_pem,
+            intermediate_pem,
+            leaf_pem,
+            leaf_label: Some(key),
+        }),
+        (ark, intermediate, leaf) => Err(SnpError::Cert(format!(
+            "envelope cert_chain is not a complete chain (ARK:{} intermediate:{} leaf:{}, {} entries)",
+            ark.is_some(),
+            intermediate.is_some(),
+            leaf.is_some(),
+            cert_chain.len()
+        ))),
+    }
 }
 
-/// Verify the SNP report **self-contained**: chain + signature derived from the
-/// envelope's own `cert_chain`. This is the offline / no-KDS path — the
-/// evidence self-authenticates against AMD's root of trust.
+/// Derive (ARK, intermediate, leaf) PEMs **from the envelope's own
+/// `cert_chain`** (self-contained, no AMD KDS). The gateway
+/// `1.110.2-kubetee.6` cert_chain is `[VCEK, ASK, ARK]`. Fail closed if any
+/// role is absent, duplicated or unknown (see [`endorsement_from_envelope`]):
+/// an empty or partial chain is NOT a pass.
+pub fn chain_from_envelope(
+    cert_chain: &[crate::envelope::CertEntry],
+) -> Result<(String, String, String), SnpError> {
+    let e = endorsement_from_envelope(cert_chain)?;
+    Ok((e.ark_pem, e.intermediate_pem, e.leaf_pem))
+}
+
+/// Verify the SNP report **self-contained** from the envelope's `cert_chain`,
+/// at verification time `now` (Unix seconds), accepting the caller's key
+/// types. The leaf's label, when present, must name the key `KEY_INFO` names.
+pub fn verify_snp_from_envelope(
+    r: &SnpReport,
+    cert_chain: &[crate::envelope::CertEntry],
+    accepted: AcceptedSigningKeys,
+    now: u64,
+) -> Result<SnpVerified, SnpError> {
+    let e = endorsement_from_envelope(cert_chain)?;
+    if let Some(label) = e.leaf_label {
+        let key = report_signing_key(r)?;
+        if label != key {
+            return Err(SnpError::Endorsement(format!(
+                "cert_chain leaf is labelled {label} but the report's KEY_INFO names the {key}"
+            )));
+        }
+    }
+    verify_snp_endorsed(
+        r,
+        &e.ark_pem,
+        &e.intermediate_pem,
+        &e.leaf_pem,
+        accepted,
+        now,
+    )
+}
+
+/// Self-contained VCEK-only check at the current wall-clock time. Kept for
+/// callers of the original API; [`verify_snp_from_envelope`] is the general form.
 pub fn verify_snp_from_chain(
     r: &SnpReport,
     cert_chain: &[crate::envelope::CertEntry],
 ) -> Result<(), SnpError> {
-    let (ark, ask, vcek) = chain_from_envelope(cert_chain)?;
-    verify_snp(r, &ark, &ask, &vcek)
+    verify_snp_from_envelope(
+        r,
+        cert_chain,
+        AcceptedSigningKeys::VCEK_ONLY,
+        crate::revocation::unix_seconds(std::time::SystemTime::now()),
+    )
+    .map(|_| ())
 }
 
 /// The FULL raw report bytes exactly as AMD encodes them (`sev::to_bytes`,
@@ -360,6 +870,75 @@ pub fn report_bytes(r: &SnpReport) -> Result<Vec<u8>, SnpError> {
     sev::parser::ByteParser::to_bytes(&report)
         .map(|b| b.to_vec())
         .map_err(|e| SnpError::Sev(format!("to_bytes: {e}")))
+}
+
+/// Parse a raw AMD attestation report (`ATTESTATION_REPORT`, 1184 bytes)
+/// into the envelope's report form, with `sev`'s decoder. Fail-closed: the
+/// result must re-encode to exactly the input bytes, so a field this crate's
+/// report form cannot carry (for example the Venice ETCB fields) rejects
+/// instead of being dropped.
+pub fn report_from_bytes(bytes: &[u8]) -> Result<SnpReport, SnpError> {
+    use sev::parser::ByteParser as _;
+    let a = AttestationReport::from_bytes(bytes)
+        .map_err(|e| SnpError::Sev(format!("from_bytes: {e}")))?;
+    if a.current_etcb.is_some() || a.launch_etcb.is_some() || a.committed_etcb.is_some() {
+        return Err(SnpError::Unsupported(
+            "reports with ETCB fields (Venice) are not supported".to_string(),
+        ));
+    }
+    let tcb = |t: TcbVersion| Tcb {
+        fmc: t.fmc,
+        bootloader: t.bootloader,
+        tee: t.tee,
+        snp: t.snp,
+        microcode: t.microcode,
+    };
+    let version = |v: Version| envelope::Version3 {
+        major: v.major,
+        minor: v.minor,
+        build: v.build,
+    };
+    let report = SnpReport {
+        version: a.version,
+        guest_svn: a.guest_svn,
+        policy: a.policy.into(),
+        family_id: a.family_id,
+        image_id: a.image_id,
+        vmpl: a.vmpl,
+        sig_algo: a.sig_algo,
+        current_tcb: tcb(a.current_tcb),
+        plat_info: a.plat_info.into(),
+        key_info: a.key_info.into(),
+        report_data: a.report_data,
+        measurement: a.measurement,
+        host_data: a.host_data,
+        id_key_digest: a.id_key_digest,
+        author_key_digest: a.author_key_digest,
+        report_id: a.report_id,
+        report_id_ma: a.report_id_ma,
+        reported_tcb: tcb(a.reported_tcb),
+        cpuid_fam_id: a.cpuid_fam_id,
+        cpuid_mod_id: a.cpuid_mod_id,
+        cpuid_step: a.cpuid_step,
+        chip_id: a.chip_id,
+        committed_tcb: tcb(a.committed_tcb),
+        current: version(a.current),
+        committed: version(a.committed),
+        launch_tcb: tcb(a.launch_tcb),
+        launch_mit_vector: a.launch_mit_vector,
+        current_mit_vector: a.current_mit_vector,
+        current_etcb: None,
+        launch_etcb: None,
+        committed_etcb: None,
+        signature_r: *a.signature.r(),
+        signature_s: *a.signature.s(),
+    };
+    if report_bytes(&report)? != bytes {
+        return Err(SnpError::Unsupported(
+            "report does not re-encode to its own bytes".to_string(),
+        ));
+    }
+    Ok(report)
 }
 
 /// Diagnostics helper: recompute the 672-byte signed body (for error output).
