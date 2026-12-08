@@ -34,6 +34,13 @@ fn verify(extra: &[&str], label: &str) -> (Output, String) {
             "--evidence",
             &fixture_path("live_evidence_v4.json"),
             "--kds=false",
+            "--amd-crl",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/amd/crl_genoa.der"
+            ),
+            "--now-iso",
+            "2026-12-08T00:00:00Z",
             "--tls-leaf",
             &leaf,
         ])
@@ -87,6 +94,13 @@ fn an_unreadable_leaf_is_an_io_error_not_a_skipped_check() {
                 "--evidence",
                 &fixture_path("live_evidence_v4.json"),
                 "--kds=false",
+                "--amd-crl",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/amd/crl_genoa.der"
+                ),
+                "--now-iso",
+                "2026-12-08T00:00:00Z",
                 "--tls-leaf",
                 "/nonexistent/kubetee-tls-leaf.der",
             ])
