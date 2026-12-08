@@ -85,6 +85,7 @@ fn derived(host_data: &str, staging_host_data: &str) -> Value {
 
 fn sign_reference(mut reference: Value) -> (Value, String) {
     let signing = SigningKey::from_bytes(&[0x42; 32]);
+    common::add_fixture_tcb_minimum(&mut reference);
     reference
         .as_object_mut()
         .expect("reference object")
@@ -110,8 +111,33 @@ fn reference_with(release_measurements: Value) -> Value {
     reference
 }
 
+/// Which key the verifier is given for the re-signed reference.
+#[derive(Clone, Copy)]
+enum Key {
+    /// The key that signed it.
+    Pinned,
+    /// No key (`--no-reference-signature`).
+    Absent,
+    /// Another key: the signature does not verify.
+    Other,
+}
+
 fn verify(reference: Value) -> String {
-    let (reference, key) = sign_reference(reference);
+    verify_with_key(reference, Key::Pinned)
+}
+
+fn verify_with_key(reference: Value, key_mode: Key) -> String {
+    let (reference, pinned) = sign_reference(reference);
+    let other = URL_SAFE_NO_PAD.encode(
+        SigningKey::from_bytes(&[0x52; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let key = match key_mode {
+        Key::Pinned => Some(pinned.as_str()),
+        Key::Absent => None,
+        Key::Other => Some(other.as_str()),
+    };
     let raw: Value = serde_json::from_str(EVIDENCE).expect("evidence JSON");
     let envelope = kv::parse_envelope(EVIDENCE).expect("AMD-signed v2 envelope");
     let leaf = base64::engine::general_purpose::STANDARD
@@ -140,10 +166,11 @@ fn verify(reference: Value) -> String {
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
-        signing_key_b64url: Some(&key),
+        signing_key_b64url: key,
         now_iso: Some("2026-11-28T12:08:37Z"),
     })
     .report()
@@ -321,5 +348,31 @@ fn reference_without_allowlist_keeps_the_current_tuple_match() {
             && report
                 .contains("PASS reference-measurement launch_measurement+host_data+report_version"),
         "a document without release_measurements keeps the current-tuple contract:\n{report}"
+    );
+}
+
+/// Review 6: a release entry of a document no pinned key authenticated is
+/// never called "signed" (the verdict still fails on the reference checks).
+#[test]
+fn an_unauthenticated_release_entry_is_never_called_signed() {
+    let image = image_ref("9.9.9-test.1", "ab");
+    for (name, key) in [
+        ("no signing key", Key::Absent),
+        ("failed signature", Key::Other),
+    ] {
+        let report = verify_with_key(reference_with(json!([current(), member()])), key);
+        assert!(
+            report.contains(&format!(
+                "PASS reference-measurement unauthenticated reference release entry {image} "
+            )) && !report.contains("signed release entry"),
+            "{name}: an unauthenticated release entry must not be called signed:\n{report}"
+        );
+    }
+    let report = verify(reference_with(json!([current(), member()])));
+    assert!(
+        report.contains(&format!(
+            "PASS reference-measurement signed release entry {image} "
+        )),
+        "a pinned key still names the entry signed:\n{report}"
     );
 }

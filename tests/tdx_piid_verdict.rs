@@ -191,8 +191,9 @@ fn verify_tdx_with_history_and_options(
             json!(base64::engine::general_purpose::STANDARD.encode(quote));
     }
     let envelope = kv::parse_envelope(&raw.to_string()).expect("synthetic relay envelope");
-    let reference =
-        sign_with_synthetic_key(serde_json::from_str(REFERENCE).expect("SNP reference JSON"));
+    let mut reference: Value = serde_json::from_str(REFERENCE).expect("SNP reference JSON");
+    common::add_fixture_tcb_minimum(&mut reference);
+    let reference = sign_with_synthetic_key(reference);
     let leaf = base64::engine::general_purpose::STANDARD
         .decode(
             TLS_LEAF
@@ -212,6 +213,7 @@ fn verify_tdx_with_history_and_options(
         registry: Some(registry),
         registry_history,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,

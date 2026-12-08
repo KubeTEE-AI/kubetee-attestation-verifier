@@ -28,6 +28,8 @@ pub enum SnpError {
     UntrustedRoot(String),
     #[error("sev: {0}")]
     Sev(String),
+    #[error("VCEK certificate does not certify this report: {0}")]
+    VcekMismatch(String),
 }
 
 fn to_tcb(t: Tcb) -> TcbVersion {
@@ -166,8 +168,126 @@ pub fn verify_snp(
 ) -> Result<(), SnpError> {
     let chain = build_chain(ark_pem, ask_pem, vcek_pem)?;
     verify_chain(&chain)?;
+    verify_vcek_binds_report(vcek_pem, r)?;
     let report = to_report(r)?;
     verify_report_signature(&chain, &report)?;
+    Ok(())
+}
+
+// AMD VCEK certificate extensions (VCEK specification, "Certificate Extensions").
+const OID_BL_SPL: &str = "1.3.6.1.4.1.3704.1.3.1";
+const OID_TEE_SPL: &str = "1.3.6.1.4.1.3704.1.3.2";
+const OID_SNP_SPL: &str = "1.3.6.1.4.1.3704.1.3.3";
+const OID_UCODE_SPL: &str = "1.3.6.1.4.1.3704.1.3.8";
+const OID_FMC_SPL: &str = "1.3.6.1.4.1.3704.1.3.9";
+const OID_HW_ID: &str = "1.3.6.1.4.1.3704.1.4";
+
+/// Decode a VCEK SPL extension value: a DER INTEGER holding one byte (0..=255).
+fn vcek_spl(value: &[u8], name: &str) -> Result<u8, SnpError> {
+    let bad = || {
+        SnpError::VcekMismatch(format!(
+            "VCEK {name} extension is not a DER INTEGER 0..=255"
+        ))
+    };
+    match value {
+        [0x02, 0x01, v] if *v < 0x80 => Ok(*v),
+        [0x02, 0x02, 0x00, v] if *v >= 0x80 => Ok(*v),
+        _ => Err(bad()),
+    }
+}
+
+/// Bind the VCEK certificate to the report it signs.
+///
+/// A VCEK is derived for one chip and one TCB, and AMD records both in the
+/// certificate: the SPL extensions name the TCB and `hwID` the chip.
+/// `sev` checks the chain and the signature but not these extensions, so
+/// without this check a report signed under a VCEK issued for an older,
+/// vulnerable TCB could claim any `reported_tcb` and pass a TCB minimum.
+/// Every SPL of the report's `reported_tcb` must equal the certificate's,
+/// and `hwID` must equal the report's `chip_id`. A missing, duplicated or
+/// malformed extension fails closed.
+pub fn verify_vcek_binds_report(vcek_pem: &str, r: &SnpReport) -> Result<(), SnpError> {
+    use x509_cert::der::DecodePem as _;
+    let cert = x509_cert::Certificate::from_pem(vcek_pem.as_bytes())
+        .map_err(|e| SnpError::Cert(format!("VCEK: {e}")))?;
+    let extensions = cert
+        .tbs_certificate()
+        .extensions()
+        .ok_or_else(|| SnpError::VcekMismatch("VCEK has no extensions".to_string()))?;
+    let find = |oid: &str| -> Result<Option<&[u8]>, SnpError> {
+        let mut found = extensions
+            .iter()
+            .filter(|ext| ext.extn_id.to_string() == oid);
+        match (found.next(), found.next()) {
+            (None, _) => Ok(None),
+            (Some(ext), None) => Ok(Some(ext.extn_value.as_bytes())),
+            (Some(_), Some(_)) => Err(SnpError::VcekMismatch(format!(
+                "VCEK carries extension {oid} more than once"
+            ))),
+        }
+    };
+    let required = |oid: &str, name: &str| -> Result<u8, SnpError> {
+        let value = find(oid)?
+            .ok_or_else(|| SnpError::VcekMismatch(format!("VCEK has no {name} extension")))?;
+        vcek_spl(value, name)
+    };
+    let tcb = r.reported_tcb;
+    let report_spl = |value: Option<u8>, name: &str| -> Result<u8, SnpError> {
+        value.ok_or_else(|| SnpError::VcekMismatch(format!("report reported_tcb has no {name}")))
+    };
+    let pairs = [
+        (
+            "blSPL",
+            required(OID_BL_SPL, "blSPL")?,
+            report_spl(tcb.bootloader, "bootloader")?,
+        ),
+        ("teeSPL", required(OID_TEE_SPL, "teeSPL")?, tcb.tee),
+        ("snpSPL", required(OID_SNP_SPL, "snpSPL")?, tcb.snp),
+        (
+            "ucodeSPL",
+            required(OID_UCODE_SPL, "ucodeSPL")?,
+            report_spl(tcb.microcode, "microcode")?,
+        ),
+    ];
+    for (name, certified, reported) in pairs {
+        if certified != reported {
+            return Err(SnpError::VcekMismatch(format!(
+                "VCEK {name} {certified} != report reported_tcb {reported}"
+            )));
+        }
+    }
+    match (find(OID_FMC_SPL)?, tcb.fmc) {
+        (None, None) => {}
+        (Some(value), Some(reported)) => {
+            let certified = vcek_spl(value, "fmcSPL")?;
+            if certified != reported {
+                return Err(SnpError::VcekMismatch(format!(
+                    "VCEK fmcSPL {certified} != report reported_tcb {reported}"
+                )));
+            }
+        }
+        (Some(_), None) => {
+            return Err(SnpError::VcekMismatch(
+                "VCEK certifies an fmcSPL but the report's reported_tcb has none".to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(SnpError::VcekMismatch(
+                "report reported_tcb has an fmc but the VCEK certifies no fmcSPL".to_string(),
+            ));
+        }
+    }
+    let hw_id = find(OID_HW_ID)?
+        .ok_or_else(|| SnpError::VcekMismatch("VCEK has no hwID extension".to_string()))?;
+    // Turin VCEKs certify an 8-byte hwID: the leading bytes of CHIP_ID.
+    let turin = r.cpuid_fam_id == Some(0x1A);
+    let bound =
+        hw_id == r.chip_id.as_slice() || (turin && hw_id.len() == 8 && hw_id == &r.chip_id[..8]);
+    if !bound {
+        return Err(SnpError::VcekMismatch(
+            "VCEK hwID is not the report's chip_id".to_string(),
+        ));
+    }
     Ok(())
 }
 

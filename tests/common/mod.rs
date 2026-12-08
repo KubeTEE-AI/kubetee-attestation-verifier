@@ -31,6 +31,41 @@ pub fn only_fixed_context_binding_failure(report: &str) -> bool {
         && report.contains("VERDICT FAIL")
 }
 
+/// The genuine v11 reference predates the signed `snp.tcb` minimum, so the
+/// verifier also fails it closed on the missing minimum. For tests that keep
+/// that genuine signature, require exactly the fixed-context rejection plus
+/// this one TCB rejection, and no other failure.
+pub const V11_NO_TCB_FAILURE: &str =
+    "FAIL snp-tcb-minimum: reference has no snp.tcb object (fail-closed)";
+
+pub fn only_v11_capture_age_failures(report: &str) -> bool {
+    let tcb_failures = report
+        .lines()
+        .filter(|line| *line == V11_NO_TCB_FAILURE)
+        .count();
+    let without_tcb: String = report
+        .lines()
+        .filter(|line| *line != V11_NO_TCB_FAILURE)
+        .collect::<Vec<_>>()
+        .join("\n");
+    tcb_failures == 1 && only_fixed_context_binding_failure(&without_tcb)
+}
+
+/// The TCB minimum the fixture reports were captured at (AMD-SB-3059 era,
+/// before the reference published `snp.tcb`). Tests that sign their own copy
+/// of a fixture reference add it, as the publisher now does.
+pub fn add_fixture_tcb_minimum(reference: &mut serde_json::Value) {
+    if reference.pointer("/snp/tcb").is_none() {
+        reference["snp"]["tcb"] = serde_json::json!({
+            "source": "https://www.amd.com/en/resources/product-security/bulletin/amd-sb-3059.html",
+            "bootloader": 12,
+            "tee": 0,
+            "snp": 28,
+            "microcode": 88
+        });
+    }
+}
+
 /// The fixture TLS leaf DER (base64 in `tls_leaf.der.b64`).
 pub fn tls_leaf() -> Vec<u8> {
     let b64 = TLS_LEAF_B64

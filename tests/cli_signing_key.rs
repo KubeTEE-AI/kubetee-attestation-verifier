@@ -157,7 +157,7 @@ fn signed_reference_verifies_under_the_built_in_default_key() {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.code() == Some(1)
-            && common::only_fixed_context_binding_failure(&stdout)
+            && common::only_v11_capture_age_failures(&stdout)
             && stdout.contains("PASS reference-signature ed25519"),
         "the built-in default key must pass the reference signature; the genuine \
          fixture's only failure is its old fixed context\nstdout: {stdout}\nstderr: {stderr}"
@@ -195,7 +195,7 @@ fn explicit_no_reference_signature_is_the_only_unpinned_mode() {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         output.status.code() == Some(1)
-            && common::only_fixed_context_binding_failure(&stdout)
+            && common::only_v11_capture_age_failures(&stdout)
             && stdout.contains("UNPINNED legacy reference"),
         "--no-reference-signature preserves the legacy unpinned behavior for \
          identity-less references; only the old fixed context fails\n\

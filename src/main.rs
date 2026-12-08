@@ -58,6 +58,12 @@ enum Cmd {
         /// below it — closes the stale-pre-revocation-registry hole.
         #[arg(long)]
         min_revision: Option<u64>,
+        /// Monotonic floor for the SNP reference: the highest
+        /// `tee-measurements.json` `version` this verifier has ever accepted
+        /// (persist it across checks). Rejects an older, validly signed
+        /// reference served again. Needs the reference signature check.
+        #[arg(long, requires = "reference")]
+        min_reference_version: Option<u64>,
         /// Pinned measurements signing key (base64url, 32 bytes:
         /// `tee-measurements-signing-key-2026.json` `public_key.x`). Verifying
         /// the reference's Ed25519 signature against this pinned key is what
@@ -169,6 +175,7 @@ fn main() {
             registry,
             registry_revision,
             min_revision,
+            min_reference_version,
             signing_key,
             no_reference_signature,
             ear_jwks,
@@ -289,6 +296,7 @@ fn main() {
                     Some(hist.as_slice())
                 },
                 min_revision,
+                min_reference_version,
                 tls_leaf_der: tls_leaf_der.as_deref(),
                 tls_domain: &tls_domain,
                 require_guest_tls_key: require_guest_tls_key

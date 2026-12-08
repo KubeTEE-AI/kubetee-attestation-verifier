@@ -9,12 +9,17 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 
 | # | Check | Evidence it reads | Trust root |
 |---|-------|-------------------|-----------|
-| 1 | **AMD chain** ARK→ASK→VCEK | `cert_chain` (or AMD KDS) | AMD root key (built into `sev`) |
+| 1 | **AMD chain** ARK→ASK→VCEK | `cert_chain` (or AMD KDS); the VCEK's TCB extensions (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`, and `fmcSPL` when present) must equal the report's `reported_tcb` and its `hwID` the report's `chip_id` | AMD root key (built into `sev`) |
 | 2 | **Report signature** | SNP report ECDSA P-384/SHA-384 over `to_bytes()[..0x2a0]` | the VCEK from (1) |
 | 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the envelope's nonce (the caller compares it with its own, see Usage) + served keyset digest |
 | 4 | **Reference measurement** | `measurement` / `host_data` equal exactly one signed `release_measurements` entry of `tee-measurements.json` (SNP; `report_version` too) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
 | 5 | **Key possession** | TLS leaf SPKI SHA-256 == `spki_sha256` in the quote-bound keyset, and a `key_possession` ECDSA P-256 signature over the quote-bound `report_data` by the per-boot key the v2 statement commits | the hardware quote |
 | 6 | **Machine identity (CHIP_ID)** | SNP report `chip_id` matches an `active` entry in the signed `attestation.machine_identity` allowlist (`kubetee.snp-instance-identities/1`) | the signed `.well-known` docs (Ed25519) |
+| 8 | **Guest policy** | the report's `policy` equals the signed `snp.policy.guest_policy`, whose descriptive fields must agree with its bits; the debug (bit 19) and migration-agent (bit 18) bits must be clear even without a reference | the signed `.well-known` docs (Ed25519) + the AMD report signature |
+| 9 | **VMPL** | the report's `vmpl` is 0 and equals the signed `snp.vmpl` | the signed `.well-known` docs (Ed25519) + the AMD report signature |
+| 10 | **TCB minimum** | each SPL of each AMD-signed TCB version in the report (`reported_tcb`, `committed_tcb`, `launch_tcb`, `current_tcb`) is at least the signed `snp.tcb` minimum, component by component (a report carrying an `fmc` SPL in any of them fails closed: the reference format has no `fmc` minimum) | the signed `.well-known` docs (Ed25519) + the VCEK binding in (1) |
+| 11 | **Reference anti-rollback** | the signed reference's `schema` is `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is not after the verification time, and `version` is at least `--min-reference-version` | the signed `.well-known` docs (Ed25519) |
+| 12 | **Registry signature + anti-rollback** | every supplied registry revision verifies under the pinned key, on the SNP path too, before its chain and `--min-revision` floor are reported as verified | the signed `.well-known` docs (Ed25519) |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 
 Every check **fails closed**: a mismatch, a malformed field, or an absent
@@ -120,6 +125,45 @@ kubetee-attestation-verifier verify \
 (`evidence.tdx`) against `tee-measurements-registry.json`. On a pure SNP
 gateway envelope (no TDX relay) that check is **skipped** — the SNP
 `reference-measurement` check is the applicable one there.
+
+Whenever a registry is supplied, its Ed25519 signature (and that of every
+`--registry-revision`) is verified against the pinned key **first**, on the
+SNP path as well as the TDX path. The chain hashes are unkeyed, so anyone can
+recompute them over an edited document; only after the signature verifies does
+`PASS registry-anti-rollback ... revision N` name a revision a caller may
+persist as its `--min-revision` floor. A registry that does not verify gives
+`FAIL registry-signature` and `SKIP registry-anti-rollback
+registry-unauthenticated`; with `--no-reference-signature` there is no key, so
+a supplied registry fails closed.
+
+`--min-reference-version N` is the same floor for `tee-measurements.json`:
+persist the `version` from the `PASS reference-anti-rollback version N ...`
+line and pass it back next time, so an older, validly signed reference served
+again fails. It needs the reference signature check (it fails closed with
+`--no-reference-signature`).
+
+The guest-policy, VMPL and TCB lines, and the release-entry form of
+`PASS reference-measurement`, say `signed` only when the reference's
+signature verified against the pinned key. With a reference whose signature
+failed, or `--no-reference-signature`, they name it `unauthenticated
+reference` instead (`PASS reference-measurement unauthenticated reference
+release entry <image_ref> ...`); such a run still fails on the reference
+signature or floor checks.
+
+The reference checks are strict on purpose:
+
+* `snp.policy` must have exactly its six published keys and `snp.tcb` exactly
+  its five. If the signed document gains a key, every client at this version
+  fails `snp-guest-policy` or `snp-tcb-minimum` until it is updated.
+* `--min-reference-version` is a floor, so a CDN edge that still serves
+  version N-1 after a client accepted version N gives a `FAIL
+  reference-anti-rollback`. That FAIL is transient: collect again once the
+  edge has the current document.
+
+Not checked: VCEK revocation (AMD's CRL), VLEK-signed reports, the guest's
+`family_id`/`image_id`/`guest_svn`, `platform_info` (SMT, TSME and the other
+platform flags), and any TCB component the reference does not publish a
+minimum for.
 
 Diagnostics — see the KDS query + the 672-byte signed body:
 

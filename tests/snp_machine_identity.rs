@@ -57,6 +57,7 @@ fn verify_with_optional_key(reference: &Value, signing_key_b64url: Option<&str>)
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
@@ -67,6 +68,7 @@ fn verify_with_optional_key(reference: &Value, signing_key_b64url: Option<&str>)
 
 fn sign_reference(mut reference: Value) -> (Value, String) {
     let signing = SigningKey::from_bytes(&[0x42; 32]);
+    common::add_fixture_tcb_minimum(&mut reference);
     reference
         .as_object_mut()
         .expect("reference object")
@@ -444,7 +446,7 @@ fn legacy_reference_without_machine_identity_is_explicitly_unpinned() {
     let verdict = verify(&reference, kv::registry::DEFAULT_SIGNING_KEY_B64URL);
     let report = verdict.report();
     assert!(
-        common::only_fixed_context_binding_failure(&report)
+        common::only_v11_capture_age_failures(&report)
             && report.contains("UNPINNED legacy reference"),
         "legacy behavior must pass but disclose that CHIP_ID was not pinned:\n{report}"
     );
@@ -476,6 +478,7 @@ fn identity_pin_is_not_evaluated_before_amd_report_verification() {
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
@@ -612,7 +615,7 @@ fn legacy_reference_stays_unpinned_without_any_signing_key() {
     let verdict = verify_with_optional_key(&reference, None);
     let report = verdict.report();
     assert!(
-        common::only_fixed_context_binding_failure(&report)
+        common::only_v11_capture_age_failures(&report)
             && report.contains("UNPINNED legacy reference"),
         "policy-absent legacy behavior must survive the unauthenticated path:\n{report}"
     );

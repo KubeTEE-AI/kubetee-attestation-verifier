@@ -34,6 +34,7 @@ fn input<'a>(
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
@@ -69,7 +70,7 @@ fn genuine_v2_capture_rejects_fixed_context_without_weakening_other_checks() {
     let verdict = kv::verify(&input(&raw, &env, &leaf, &reference, Some(&ear_policy)));
     let report = verdict.report();
     assert!(
-        common::only_fixed_context_binding_failure(&report),
+        common::only_v11_capture_age_failures(&report),
         "the genuine capture must fail only its retired fixed context:\n{report}"
     );
     assert!(report.contains("PASS amd-chain"));
@@ -125,7 +126,7 @@ fn mutations_of_v2_deployment_inputs_do_not_fallback() {
         let report = verdict.report();
         let failures: Vec<_> = report
             .lines()
-            .filter(|line| line.starts_with("FAIL "))
+            .filter(|line| line.starts_with("FAIL ") && *line != common::V11_NO_TCB_FAILURE)
             .collect();
         assert_eq!(
             failures.len(),
@@ -144,7 +145,7 @@ fn mutations_of_v2_deployment_inputs_do_not_fallback() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            common::only_fixed_context_binding_failure(&without_mutation_failure),
+            common::only_v11_capture_age_failures(&without_mutation_failure),
             "the only other failure for tampered {path} must be the retired fixed context:\n{report}"
         );
     }

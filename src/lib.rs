@@ -127,6 +127,12 @@ pub struct VerifyInput<'a> {
     /// (the stale doc has a valid signature and a self-consistent chain, so
     /// only the floor catches it). `None` skips the floor (fresh verifier).
     pub min_revision: Option<u64>,
+    /// Monotonic floor for the SNP reference (`tee-measurements.json`): the
+    /// highest reference `version` this verifier has accepted before. A
+    /// reference below it is rejected, which an older validly signed document
+    /// would otherwise pass. `None` skips the floor (fresh verifier); a floor
+    /// with no signing key fails closed.
+    pub min_reference_version: Option<u64>,
     /// Raw TLS leaf (DER) served on the connection.
     pub tls_leaf_der: Option<&'a [u8]>,
     pub tls_domain: &'a str,
@@ -150,15 +156,37 @@ pub struct VerifyInput<'a> {
     pub now_iso: Option<&'a str>,
 }
 
-/// The PASS line for an admitted report; a release member names its image.
-fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch) -> String {
+/// A rejection's own text, without the "registry rejected:" prefix: the
+/// platform and freshness checks already name themselves.
+fn rejection(e: &registry::RegistryError) -> String {
+    match e {
+        registry::RegistryError::Rejected(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// How a PASS line names the reference: "signed" only when a pinned key
+/// authenticated it (its signature failed, or --no-reference-signature, is
+/// an "unauthenticated reference").
+fn reference_source(authenticated: bool) -> &'static str {
+    if authenticated {
+        "signed"
+    } else {
+        "unauthenticated reference"
+    }
+}
+
+/// The PASS line for an admitted report; a release member names its image
+/// and whether a pinned key authenticated the document that lists it.
+fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch, authenticated: bool) -> String {
     match admitted {
         registry::SnpReleaseMatch::Current => {
             "PASS reference-measurement launch_measurement+host_data+report_version".to_string()
         }
         registry::SnpReleaseMatch::Release { image_ref } => format!(
-            "PASS reference-measurement signed release entry {image_ref} \
-             launch_measurement+host_data+report_version"
+            "PASS reference-measurement {} release entry {image_ref} \
+             launch_measurement+host_data+report_version",
+            reference_source(authenticated)
         ),
     }
 }
@@ -168,6 +196,10 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     let fail = |lines: &mut Vec<String>, msg: String| {
         lines.push(format!("FAIL {msg}"));
     };
+    let now = input
+        .now_iso
+        .map(str::to_string)
+        .unwrap_or_else(registry::now_iso_utc);
 
     // The explicit protocol label must match the cryptosystem the verifier
     // reconstructed; an otherwise-valid quote cannot silently relabel v2.
@@ -237,6 +269,9 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         Ok(_) => lines.push("PASS deployment-config sha384(initdata_toml) binds SNP host_data and any TDX mrconfigid".into()),
         Err(e) => fail(&mut lines, format!("deployment-config: {e}")),
     }
+    // Whether a pinned key authenticated the reference; the platform lines
+    // below say "signed" only then.
+    let mut reference_authenticated = false;
     if let Some(reference) = input.snp_reference {
         // Authenticate the expectation document BEFORE extracting any machine
         // identity from it: a policy=required identity pin must come from a
@@ -253,11 +288,39 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         }
         let identity_present = reference.pointer("/attestation/machine_identity").is_some()
             || reference.pointer("/attestation/machine_custody").is_some();
-        let reference_authenticated = matches!(&signature_check, Some(Ok(())));
+        reference_authenticated = matches!(&signature_check, Some(Ok(())));
+        // The document's own version, status and not_before, read only from
+        // an authenticated document. A caller-supplied floor cannot be
+        // honoured against a document no pinned key authenticated.
+        match (&signature_check, input.min_reference_version) {
+            (Some(Ok(())), floor) => {
+                match registry::verify_reference_freshness(reference, floor, &now) {
+                    Ok(fresh) => lines.push(format!(
+                        "PASS reference-anti-rollback version {} status active not_before {} floor {floor:?}",
+                        fresh.version, fresh.not_before
+                    )),
+                    Err(e) => fail(&mut lines, rejection(&e)),
+                }
+            }
+            (Some(Err(_)), _) => {
+                lines.push("SKIP reference-anti-rollback reference-unauthenticated".to_string())
+            }
+            (None, Some(_)) => fail(
+                &mut lines,
+                "reference-anti-rollback: a reference version floor needs a pinned signing key (fail-closed)"
+                    .to_string(),
+            ),
+            (None, None) => {
+                lines.push("SKIP reference-anti-rollback reference-unauthenticated".to_string())
+            }
+        }
         if snp_verified {
             match registry::match_snp_release(&input.envelope.snp, reference) {
                 Ok(admitted) => {
-                    lines.push(reference_measurement_pass(&admitted));
+                    lines.push(reference_measurement_pass(
+                        &admitted,
+                        reference_authenticated,
+                    ));
                     if identity_present && !reference_authenticated {
                         match &signature_check {
                             // The FAIL reference-signature line above already
@@ -313,7 +376,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                                 "PASS snp-machine-identity UNPINNED legacy reference (chip_id not checked)"
                                     .to_string(),
                             ),
-                            Err(e) => fail(&mut lines, format!("{e}")),
+                            Err(e) => fail(&mut lines, rejection(&e)),
                         }
                     }
                 }
@@ -329,12 +392,69 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             }
         } else {
             match registry::match_snp_release(&input.envelope.snp, reference) {
-                Ok(admitted) => lines.push(reference_measurement_pass(&admitted)),
+                Ok(admitted) => lines.push(reference_measurement_pass(
+                    &admitted,
+                    reference_authenticated,
+                )),
                 Err(e) => fail(&mut lines, format!("reference-measurement: {e}")),
             }
             lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
         }
     }
+    // (4b) Guest policy, VMPL and TCB minimum. The AMD report signature covers
+    // these report fields; the debug and migration-agent bits and VMPL 0 hold
+    // with or without a reference, and a reference adds the exact signed
+    // policy and the signed TCB minimum.
+    let report = &input.envelope.snp;
+    // A reference no pinned key authenticated (its signature failed, or
+    // --no-reference-signature) is named as such, never as "signed".
+    let source = reference_source(reference_authenticated);
+    match registry::check_snp_guest_invariants(report) {
+        Err(e) => fail(&mut lines, rejection(&e)),
+        Ok(()) => match input.snp_reference {
+            Some(reference) => {
+                match registry::match_snp_guest_policy(report, reference) {
+                    Ok(policy) => lines.push(format!(
+                        "PASS snp-guest-policy 0x{policy:016x} equals the {source} guest_policy; debug and migrate_ma disabled"
+                    )),
+                    Err(e) => fail(&mut lines, rejection(&e)),
+                }
+                match registry::match_snp_vmpl(report, reference) {
+                    Ok(vmpl) => {
+                        lines.push(format!("PASS snp-vmpl {vmpl} equals the {source} vmpl"))
+                    }
+                    Err(e) => fail(&mut lines, rejection(&e)),
+                }
+                match registry::match_snp_tcb_minimum(report, reference) {
+                    Ok(minimum) => {
+                        let reported = report.reported_tcb;
+                        lines.push(format!(
+                            "PASS snp-tcb-minimum reported_tcb bootloader={} tee={} snp={} microcode={} \
+                             >= {source} minimum bootloader={} tee={} snp={} microcode={}; \
+                             committed_tcb, launch_tcb and current_tcb also meet it",
+                            reported.bootloader.unwrap_or(0),
+                            reported.tee,
+                            reported.snp,
+                            reported.microcode.unwrap_or(0),
+                            minimum.bootloader,
+                            minimum.tee,
+                            minimum.snp,
+                            minimum.microcode
+                        ))
+                    }
+                    Err(e) => fail(&mut lines, rejection(&e)),
+                }
+            }
+            None => {
+                lines.push(format!(
+                    "PASS snp-guest-policy 0x{:016x} debug and migrate_ma disabled (no reference supplied)",
+                    report.policy
+                ));
+                lines.push("PASS snp-vmpl 0 (no reference supplied)".to_string());
+            }
+        },
+    }
+
     if let Some(registry) = input.registry {
         // (3.5) Anti-rollback: chain + monotonic floor (Phase 6 §3.2). Runs for
         // ANY supplied registry, before its records are used for matching — and
@@ -348,6 +468,37 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             Some(h) => h,
             None => single.as_slice(),
         };
+        // Authenticate the registry and every served revision BEFORE its
+        // version can be reported as verified: the chain hashes are unkeyed,
+        // so anyone can recompute them over an edited document, and a caller
+        // that persists the reported revision as its floor must never persist
+        // one no pinned key signed (fail-closed, on the SNP path too).
+        let registry_authenticated = match input.signing_key_b64url {
+            Some(key) => {
+                let unsigned = std::iter::once(registry)
+                    .chain(docs.iter().copied())
+                    .map(|doc| verify_registry_signature(doc, key))
+                    .find_map(Result::err);
+                match unsigned {
+                    None => {
+                        lines.push("PASS registry-signature ed25519".to_string());
+                        true
+                    }
+                    Some(e) => {
+                        fail(&mut lines, format!("registry-signature: {e}"));
+                        false
+                    }
+                }
+            }
+            None => {
+                fail(
+                    &mut lines,
+                    "registry-signature: a supplied registry needs a pinned signing key (fail-closed)"
+                        .to_string(),
+                );
+                false
+            }
+        };
         let history_verified = match verify_history(docs, input.min_revision) {
             Ok((version, latest_content, latest_transition)) => {
                 let selected_version = registry.get("version").and_then(|value| value.as_u64());
@@ -358,12 +509,18 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                             && content == latest_content
                             && transition == latest_transition =>
                     {
-                        lines.push(format!(
-                            "PASS registry-anti-rollback chain-links revision {version} \
-                         transition {transition} floor {:?}",
-                            input.min_revision
-                        ));
-                        true
+                        if registry_authenticated {
+                            lines.push(format!(
+                                "PASS registry-anti-rollback chain-links revision {version} \
+                             transition {transition} floor {:?}",
+                                input.min_revision
+                            ));
+                        } else {
+                            lines.push(
+                                "SKIP registry-anti-rollback registry-unauthenticated".to_string(),
+                            );
+                        }
+                        registry_authenticated
                     }
                     (_, Ok(_)) => {
                         fail(
@@ -394,20 +551,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                 );
             }
             Some(tdx_ev) => {
-                let signature_check = input
-                    .signing_key_b64url
-                    .map(|key| verify_registry_signature(registry, key));
-                match &signature_check {
-                    Some(Ok(())) => lines.push("PASS registry-signature ed25519".to_string()),
-                    Some(Err(e)) => fail(&mut lines, format!("registry-signature: {e}")),
-                    None => {}
-                }
-                let registry_authenticated =
-                    history_verified && matches!(&signature_check, Some(Ok(())));
-                let now = input
-                    .now_iso
-                    .map(str::to_string)
-                    .unwrap_or_else(registry::now_iso_utc);
+                let registry_authenticated = history_verified && registry_authenticated;
                 let selection = registry_records(registry).and_then(|records| {
                     let obs = tdx_regs(tdx_ev);
                     match_any_active_record_with_identity(&obs, &records, &now).cloned()
