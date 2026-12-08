@@ -1,8 +1,9 @@
 //! Intel TDX Platform Instance ID (PIID) policy over authenticated records.
 //!
 //! This module does not parse or verify Intel certificates or quotes. Its
-//! collateral input is a typed capability supplied by the caller only after an
-//! actual TDX/PCK verification path has authenticated that metadata.
+//! collateral input is a typed capability produced by an actual TDX/PCK
+//! verification path: [`crate::tdx_dcap::verify_tdx_quote`] in this crate, or
+//! a caller's own.
 
 use crate::registry::{Record, RegistryError};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -442,11 +443,12 @@ pub fn match_tdx_machine_identity(
             identity.capture.pck_ca, collateral.pck_ca
         )));
     }
-    if identity.capture.quote_sha256 != collateral.quote_sha256 {
-        return Err(identity_error(
-            "capture.quote_sha256 does not match verified collateral",
-        ));
-    }
+    // `capture.quote_sha256` is provenance: it names the quote the publisher
+    // read the PIID from, and only its format is checked above. It is NOT
+    // compared with the presented quote, so a fresh quote from a listed
+    // machine can pass. What ties the collateral to this evidence is the
+    // raw-quote digest check below; what ties the machine to the record is
+    // the PIID allowlist.
     if identity.capture.verifier != collateral.verifier {
         return Err(identity_error(
             "capture.verifier does not match verified collateral",

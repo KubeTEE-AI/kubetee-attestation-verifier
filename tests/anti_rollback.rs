@@ -112,6 +112,7 @@ fn verify_with_registry_and_key(
         snp_reference: None,
         registry: Some(registry),
         tdx_collateral: None,
+        tdx_dcap: None,
         registry_history: history,
         min_revision,
         min_reference_version: None,

@@ -253,3 +253,5 @@ pub fn x509_leaf(der: &[u8]) -> x509_cert::Certificate {
     use x509_cert::der::Decode as _;
     x509_cert::Certificate::from_der(der).unwrap()
 }
+
+pub mod tdx;

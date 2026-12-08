@@ -222,6 +222,7 @@ fn verify_tdx_with_history_and_options(
         signing_key_b64url,
         now_iso: Some("2026-11-29T00:00:00Z"),
         tdx_collateral: collateral,
+        tdx_dcap: None,
     })
 }
 
