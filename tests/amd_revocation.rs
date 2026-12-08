@@ -341,3 +341,106 @@ fn verify_fails_closed_on_a_bad_crl() {
         assert_revocation_fails(&verify_with(kv::AmdCrlInput::Der(crl), now), reason);
     }
 }
+
+// ---- the lookup over the chain that actually endorsed the report ----
+
+/// The live Genoa capture, endorsed by the real ARK -> ASK -> VCEK chain.
+fn live_endorsement() -> kv::SnpVerified {
+    let env = kv::parse_envelope(EVIDENCE).unwrap();
+    kv::verify_snp_endorsed(
+        &env.snp,
+        ARK,
+        GENOA_ASK,
+        VCEK,
+        kv::AcceptedSigningKeys::VCEK_ONLY,
+        NOW,
+    )
+    .expect("the live capture is endorsed")
+}
+
+/// The Trustee VLEK sample, endorsed by ARK-Milan -> ASVK-Milan -> VLEK at a
+/// time inside the sample VLEK's validity (2025-06-01).
+fn vlek_endorsement() -> kv::SnpVerified {
+    let report =
+        kv::snp::report_from_bytes(include_bytes!("fixtures/amd/vlek_report_milan.bin")).unwrap();
+    let vlek =
+        x509_cert::Certificate::from_der(include_bytes!("fixtures/amd/vlek_milan.der")).unwrap();
+    use x509_cert::der::{Decode as _, EncodePem as _};
+    let vlek_pem = vlek.to_pem(x509_cert::der::pem::LineEnding::LF).unwrap();
+    kv::verify_snp_endorsed(
+        &report,
+        std::str::from_utf8(sev::certs::snp::builtin::milan::ARK).unwrap(),
+        include_str!("fixtures/amd/asvk_milan.pem"),
+        &vlek_pem,
+        kv::AcceptedSigningKeys::VCEK_AND_VLEK,
+        1_748_736_000,
+    )
+    .expect("the VLEK sample is endorsed")
+}
+
+#[test]
+fn check_endorsement_looks_up_the_endorsing_ark_and_ask() {
+    let endorsed = live_endorsement();
+    assert_eq!(endorsed.ark_serial, vec![0x02, 0x00, 0x00]);
+    assert_eq!(endorsed.intermediate_serial, vec![0x02, 0x00, 0x02]);
+    let crl = kv::check_endorsement(GENOA_CRL, &endorsed, NOW).expect("not revoked");
+    assert_eq!(crl.crl_number.as_deref(), Some("13"));
+
+    // AMD's real revoked Genoa serial, as the chain's intermediate: no AMD-
+    // signed certificate with that serial is available, so the endorsement's
+    // serial is set to it. A lookup that skipped the intermediate (or checked
+    // the ARK twice) would pass this.
+    let mut revoked_ask = endorsed.clone();
+    revoked_ask.intermediate_serial = vec![0x02, 0x00, 0x01];
+    assert_eq!(
+        kv::check_endorsement(GENOA_CRL, &revoked_ask, NOW).unwrap_err(),
+        CrlError::Revoked {
+            name: "ASK".to_string(),
+            serial: "020001".to_string(),
+            product: "Genoa",
+            revoked_at: 1_667_235_600,
+        }
+    );
+    // ... and as the ARK (a lookup that checked the intermediate twice).
+    let mut revoked_ark = endorsed;
+    revoked_ark.ark_serial = vec![0x02, 0x00, 0x01];
+    assert!(
+        matches!(
+            kv::check_endorsement(GENOA_CRL, &revoked_ark, NOW).unwrap_err(),
+            CrlError::Revoked { name, .. } if name == "ARK"
+        ),
+        "a revoked ARK serial must reject"
+    );
+}
+
+#[test]
+fn check_endorsement_looks_up_the_asvk_of_a_vlek_chain() {
+    let endorsed = vlek_endorsement();
+    assert_eq!(endorsed.signing_key, kv::AmdSigningKey::Vlek);
+    assert_eq!(endorsed.product, "Milan");
+    assert_eq!(endorsed.intermediate_serial, vec![0x01, 0x01, 0x01]);
+    // The real Milan CRL (verified at its own validity time) lists neither the
+    // Milan ARK nor the Milan ASVK.
+    kv::check_endorsement(MILAN_CRL, &endorsed, NOW).expect("ASVK-Milan is not revoked");
+    // The Milan CRL is not the Genoa one: the pinned ARK decides.
+    assert!(matches!(
+        kv::check_endorsement(GENOA_CRL, &endorsed, NOW).unwrap_err(),
+        CrlError::Issuer("Milan")
+    ));
+
+    // The ASVK slot reads the intermediate serial under its own name. Only
+    // Genoa's CRL revokes anything, so the endorsement is moved to Genoa's
+    // ARK with AMD's revoked serial 0x020001 as the ASVK.
+    let mut revoked = endorsed;
+    revoked.product = "Genoa";
+    revoked.ark_der = ark("Genoa");
+    revoked.ark_serial = vec![0x02, 0x00, 0x00];
+    revoked.intermediate_serial = vec![0x02, 0x00, 0x01];
+    assert!(
+        matches!(
+            kv::check_endorsement(GENOA_CRL, &revoked, NOW).unwrap_err(),
+            CrlError::Revoked { name, serial, .. } if name == "ASVK" && serial == "020001"
+        ),
+        "a revoked ASVK serial must reject"
+    );
+}

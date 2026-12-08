@@ -276,6 +276,11 @@ pub fn build_chain(ark_pem: &str, ask_pem: &str, vcek_pem: &str) -> Result<Chain
 /// Verify the AMD chain (ARK self-signed + ARK signs ASK + ASK signs VCEK),
 /// and **pin the ARK to a known AMD root of trust** (see [`pin_ark`]) — the
 /// self-consistency `sev` checks is not enough on its own.
+///
+/// **No revocation check.** This does not consult AMD's CRL, and it returns
+/// nothing the CRL check needs: use [`verify_snp_endorsed`] (or
+/// [`verify_snp_from_envelope`]) with [`crate::revocation::check_endorsement`],
+/// or [`crate::verify`], which runs both.
 pub fn verify_chain(chain: &Chain) -> Result<(), SnpError> {
     pin_ark(&chain.ca.ark)?;
     chain.verify().map_err(|_| SnpError::ChainInvalid)?;
@@ -299,6 +304,11 @@ pub fn verify_report_signature(chain: &Chain, report: &AttestationReport) -> Res
 /// Full SNP check over a VCEK chain: chain + report signature, accepting a
 /// VCEK-signed report only, at the current wall-clock time. Kept for callers
 /// of the original API; [`verify_snp_endorsed`] is the general form.
+///
+/// **No revocation check.** This does not consult AMD's CRL, and it returns
+/// nothing the CRL check needs: use [`verify_snp_endorsed`] (or
+/// [`verify_snp_from_envelope`]) with [`crate::revocation::check_endorsement`],
+/// or [`crate::verify`], which runs both.
 pub fn verify_snp(
     r: &SnpReport,
     ark_pem: &str,
@@ -392,6 +402,10 @@ fn check_validity(cert: &x509_cert::Certificate, role: &str, now: u64) -> Result
 /// 6. The leaf certifies this report: [`verify_vcek_binds_report`] or
 ///    [`verify_vlek_binds_report`].
 /// 7. The report signature verifies under the leaf.
+///
+/// **No revocation check.** This does not consult AMD's CRL. Pass the result
+/// to [`crate::revocation::check_endorsement`], or use [`crate::verify`],
+/// which runs both.
 pub fn verify_snp_endorsed(
     r: &SnpReport,
     ark_pem: &str,
@@ -820,6 +834,10 @@ pub fn chain_from_envelope(
 /// Verify the SNP report **self-contained** from the envelope's `cert_chain`,
 /// at verification time `now` (Unix seconds), accepting the caller's key
 /// types. The leaf's label, when present, must name the key `KEY_INFO` names.
+///
+/// **No revocation check.** This does not consult AMD's CRL. Pass the result
+/// to [`crate::revocation::check_endorsement`], or use [`crate::verify`],
+/// which runs both.
 pub fn verify_snp_from_envelope(
     r: &SnpReport,
     cert_chain: &[crate::envelope::CertEntry],
@@ -847,6 +865,11 @@ pub fn verify_snp_from_envelope(
 
 /// Self-contained VCEK-only check at the current wall-clock time. Kept for
 /// callers of the original API; [`verify_snp_from_envelope`] is the general form.
+///
+/// **No revocation check.** This does not consult AMD's CRL, and it returns
+/// nothing the CRL check needs: use [`verify_snp_endorsed`] (or
+/// [`verify_snp_from_envelope`]) with [`crate::revocation::check_endorsement`],
+/// or [`crate::verify`], which runs both.
 pub fn verify_snp_from_chain(
     r: &SnpReport,
     cert_chain: &[crate::envelope::CertEntry],

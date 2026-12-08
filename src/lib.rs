@@ -71,7 +71,7 @@ pub use registry::{
     tdx_regs, transition_hash, verify_chain_links, verify_deployment_config, verify_history,
     verify_registry_signature,
 };
-pub use revocation::{CrlError, VerifiedCrl, verify_amd_crl};
+pub use revocation::{CrlError, VerifiedCrl, check_endorsement, verify_amd_crl};
 pub use snp::{
     AcceptedSigningKeys, AmdSigningKey, EnvelopeEndorsement, SnpError, SnpVerified, build_chain,
     chain_from_envelope, endorsement_from_envelope, kds_product, report_signing_key, verify_chain,
@@ -228,21 +228,8 @@ fn amd_revocation(
         AmdCrlInput::Der(der) => der,
         AmdCrlInput::Unavailable(reason) => return Err(CrlError::Unavailable(reason.to_string())),
     };
-    let crl = revocation::verify_amd_crl(der, &verified.ark_der, verified.product, now_unix)?;
+    let crl = revocation::check_endorsement(der, verified, now_unix)?;
     let intermediate = verified.signing_key.intermediate();
-    revocation::check_not_revoked(
-        &crl,
-        &[
-            revocation::CheckedCert {
-                name: "ARK",
-                serial: &verified.ark_serial,
-            },
-            revocation::CheckedCert {
-                name: intermediate,
-                serial: &verified.intermediate_serial,
-            },
-        ],
-    )?;
     Ok(format!(
         "PASS amd-revocation ARK-{} CRL number {} thisUpdate {} nextUpdate {}: ARK {} and {intermediate} {} not revoked",
         crl.product,

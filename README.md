@@ -171,11 +171,16 @@ The reference checks are strict on purpose:
 
 Not checked: the guest's `family_id`/`image_id`/`guest_svn`, `platform_info`
 (SMT, TSME and the other platform flags), and any TCB component the reference
-does not publish a minimum for. AMD publishes no CRL that can revoke an
-individual VCEK or VLEK, so none is checked (see [AMD revocation](#amd-revocation-crl)).
-A chip-secret VCEK (`SIGNING_KEY` 2) and a VLEK on Turin or later are refused,
-not verified. VLEK is tested against sample evidence only and has not been
-exercised against live KubeTEE hardware.
+does not publish a minimum for. No revocation of an individual VCEK or VLEK
+is checked: by AMD's key usage and the CRLs it serves, its CRLs cover only
+the certificates the ARK issues (see [AMD revocation](#amd-revocation-crl)).
+An older CRL that is still before its `nextUpdate` passes: there is no
+CRL-number floor. A chip-secret VCEK (`SIGNING_KEY` 2) and a VLEK on Turin or
+later are refused, not verified. With VLEK accepted, any cloud provider's VLEK
+passes: the verdict prints its `csp_id`, and nothing compares it with an
+expected provider. VLEK is tested against sample evidence only and has not
+been exercised against live KubeTEE hardware. No VLEK-signed report has passed
+the full `verify()` or CLI path.
 
 Diagnostics — see the KDS query + the 672-byte signed body:
 
@@ -201,7 +206,10 @@ that added this check):
   The served CRLs bear this out: issuer `CN=ARK-{product}`, and the only
   revoked entry in any of them is Genoa serial `0x020001`, the Genoa ASK
   replaced in 2022 by the current `0x020002`.
-* No AMD CRL covers an individual VCEK or VLEK: their issuer cannot sign CRLs.
+* Inferred from that key usage and from the CRLs served, not stated by AMD
+  in these words: no AMD CRL covers an individual VCEK or VLEK, since the
+  certificates that issue them (ASK, ASVK) cannot sign CRLs and AMD documents
+  no other CRL.
   (57230 Table 9 also gives a VCEK's serial number as zero; the VCEKs KDS
   serves today carry random 20-byte serials, the VLEK sample's is zero.) A
   vulnerable VCEK or VLEK is retired through the TCB instead: check 10.
@@ -216,7 +224,10 @@ What the verifier does (`src/revocation.rs`), every step fail-closed:
    fails here.
 4. `thisUpdate ≤ now < nextUpdate`, at the same verification time as every
    other check (`--now-iso`, default wall clock). A CRL without `nextUpdate`
-   fails. AMD's CRLs are valid for about six weeks.
+   fails. AMD's CRLs are valid for about six weeks. An older CRL still
+   before its `nextUpdate` passes even after AMD has published a newer one:
+   there is no CRL-number floor, so an `--amd-crl` file can be up to that
+   old.
 5. Any critical CRL or entry extension fails (none is processed).
 6. Neither the ARK's nor the intermediate's serial is listed, whatever the
    reason code.
@@ -232,14 +243,21 @@ otherwise turn revocation off. For offline and air-gapped use, fetch the CRL
 beforehand and pass `--amd-crl FILE` (DER, or PEM `X509 CRL`); it is checked
 exactly like a fetched one, so it must be current. Library callers pass
 `VerifyInput::amd_crl` (`AmdCrlInput::Der` or `AmdCrlInput::Unavailable`); the
-library never makes a network call.
+library never makes a network call. The lower-level `verify_snp*` and
+`verify_chain` functions do **not** check revocation: pass the result of
+`verify_snp_endorsed` or `verify_snp_from_envelope` to
+`revocation::check_endorsement`, or call `verify()`, which runs both.
 
 **TLS:** AMD documents the KDS interface as "using TLS 1.2" (57230 Chapter 4),
 and on 2026-12-08 `kdsintf.amd.com` refused a TLS 1.3-only handshake with a
 `protocol_version` alert. The verifier's one network client (`src/kds.rs`)
 therefore allows TLS 1.2, for that host only: it refuses any other host, plain
 HTTP and redirects. The CRL and the certificates carry their own signatures,
-so the transport is not what authenticates them.
+so the transport is not what authenticates them. A response body over 1 MiB
+is refused. A `429 Too Many Requests` is retried once after its `Retry-After`
+(57230 Chapter 4 asks clients to honor it), 10 seconds when the header is
+absent; a `Retry-After` over 30 seconds, or one that is a date, fails the
+fetch instead of stalling.
 
 ## VLEK-signed reports
 
@@ -281,6 +299,16 @@ live KubeTEE hardware. The sample is the VLEK-signed Milan report and VLEK
 certificate published by the Confidential Containers Trustee project, with
 AMD's Milan ASVK from KDS (`tests/fixtures/amd/SOURCES.md`). KubeTEE's own SNP
 hosts sign with the VCEK.
+
+No VLEK-signed report has passed the full `verify()` or CLI path. The sample
+VLEK expired on 2025-12-10, and the oldest AMD CRL on file starts on
+2026-11-24 (no archived Milan CRL from the VLEK's validity period was found).
+So `tests/vlek.rs` runs the sample through `verify()` at 2025-06-01: the chain
+passes and names the VLEK, and the verdict then fails on `amd-revocation`
+because the CRL is not yet valid. The ASVK's CRL lookup is tested on the
+sample's real endorsement against AMD's real Milan CRL
+(`tests/amd_revocation.rs`), not inside a passing verdict. The CLI has not
+been run on a VLEK-signed report.
 
 ## SNP release membership
 

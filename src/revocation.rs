@@ -262,6 +262,34 @@ pub fn check_not_revoked(crl: &VerifiedCrl, certs: &[CheckedCert<'_>]) -> Result
     Ok(())
 }
 
+/// The whole revocation check for an endorsed report: verify `crl_der`
+/// against the ARK that [`crate::snp::verify_snp_endorsed`] pinned, at `now`
+/// (Unix seconds), then fail if the CRL lists that ARK or the intermediate
+/// (the ASK for a VCEK, the ASVK for a VLEK) of the chain that endorsed the
+/// report. This is what [`crate::verify`] runs; library callers of the
+/// `verify_snp*` functions must run it themselves.
+pub fn check_endorsement(
+    crl_der: &[u8],
+    endorsed: &crate::snp::SnpVerified,
+    now: u64,
+) -> Result<VerifiedCrl, CrlError> {
+    let crl = verify_amd_crl(crl_der, &endorsed.ark_der, endorsed.product, now)?;
+    check_not_revoked(
+        &crl,
+        &[
+            CheckedCert {
+                name: "ARK",
+                serial: &endorsed.ark_serial,
+            },
+            CheckedCert {
+                name: endorsed.signing_key.intermediate(),
+                serial: &endorsed.intermediate_serial,
+            },
+        ],
+    )?;
+    Ok(crl)
+}
+
 /// Read an operator-supplied CRL file: DER, or PEM (`X509 CRL`).
 pub fn crl_der_from_file_bytes(bytes: &[u8]) -> Result<Vec<u8>, CrlError> {
     if bytes.starts_with(b"-----BEGIN") {

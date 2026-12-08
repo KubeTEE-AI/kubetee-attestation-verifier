@@ -451,3 +451,148 @@ fn envelope_chains_fail_closed_on_bad_labels() {
         assert!(error.to_string().contains(expected), "{expected}: {error}");
     }
 }
+
+// ---- the VLEK sample through `verify()` ----
+//
+// The sample VLEK expired 2025-12-10 and the only AMD CRLs on file start
+// 2026-11-24 (no archived Milan CRL from the VLEK's validity was found), so
+// no frozen vector lets a VLEK report pass amd-revocation. These tests show
+// what `verify()` does with one: the chain passes and names the VLEK, and
+// the verdict then fails closed on the CRL.
+
+const MILAN_CRL: &[u8] = include_bytes!("fixtures/amd/crl_milan.der");
+
+fn verify_vlek_envelope(accepted: AcceptedSigningKeys, crl: kv::AmdCrlInput<'_>) -> String {
+    let raw: serde_json::Value = serde_json::from_str(LIVE_EVIDENCE).unwrap();
+    let mut env = kv::parse_envelope(LIVE_EVIDENCE).unwrap();
+    env.snp = report();
+    env.cert_chain = vec![
+        entry("VLEK", VLEK_DER),
+        entry("ASVK", &der_of(ASVK_MILAN)),
+        entry("ARK", &der_of(&milan_ark())),
+    ];
+    kv::verify(&kv::VerifyInput {
+        ear_policy: None,
+        raw: &raw,
+        envelope: &env,
+        ark_pem: None,
+        ask_pem: None,
+        vcek_pem: None,
+        accepted_signing_keys: accepted,
+        amd_crl: crl,
+        snp_reference: None,
+        registry: None,
+        tdx_collateral: None,
+        registry_history: None,
+        min_revision: None,
+        min_reference_version: None,
+        tls_leaf_der: None,
+        tls_domain: "llm.kubetee.ai",
+        require_guest_tls_key: false,
+        signing_key_b64url: None,
+        now_iso: Some("2025-06-01T00:00:00Z"),
+    })
+    .report()
+}
+
+#[test]
+fn verify_runs_a_vlek_report_through_the_chain_and_then_the_crl() {
+    let report = verify_vlek_envelope(
+        AcceptedSigningKeys::VCEK_AND_VLEK,
+        kv::AmdCrlInput::Der(MILAN_CRL),
+    );
+    assert!(
+        report.contains(
+            "PASS amd-chain ark->asvk->vlek + report-signature (Milan, signing key VLEK)"
+        ) && report.contains(
+            "PASS amd-signing-key VLEK csp_id \"CN=cc-us-east-2.amazonaws.com\" (accepted: VCEK, VLEK)"
+        ) && report.contains("FAIL amd-revocation: AMD CRL is not yet valid")
+            && report.contains("VERDICT FAIL"),
+        "{report}"
+    );
+
+    let report = verify_vlek_envelope(
+        AcceptedSigningKeys::VCEK_AND_VLEK,
+        kv::AmdCrlInput::Unavailable("none on file"),
+    );
+    assert!(
+        report.contains("PASS amd-chain ark->asvk->vlek")
+            && report.contains("FAIL amd-revocation: no AMD CRL: none on file (fail-closed)")
+            && report.contains("VERDICT FAIL"),
+        "{report}"
+    );
+}
+
+#[test]
+fn verify_refuses_a_vlek_report_by_default() {
+    let report = verify_vlek_envelope(
+        AcceptedSigningKeys::default(),
+        kv::AmdCrlInput::Der(MILAN_CRL),
+    );
+    assert!(
+        report.contains("FAIL amd-chain")
+            && report.contains("report is signed by the VLEK; accepted signing keys: VCEK")
+            && report.contains("SKIP amd-revocation amd-chain-unverified")
+            && !report.contains("PASS amd-signing-key"),
+        "{report}"
+    );
+}
+
+// ---- validity of every chain certificate, at its boundaries ----
+
+// ARK-Milan: 2020-10-22T17:23:05Z .. 2045-10-22T17:23:05Z.
+const ARK_NOT_BEFORE: u64 = 1_603_387_385;
+const ARK_NOT_AFTER: u64 = 2_392_305_785;
+// ASVK-Milan: 2022-11-16T22:45:24Z .. 2047-11-16T22:45:24Z.
+const ASVK_NOT_BEFORE: u64 = 1_668_638_724;
+
+fn validity_error(now: u64) -> String {
+    match verify(
+        &report(),
+        ASVK_MILAN,
+        &pem(VLEK_DER),
+        AcceptedSigningKeys::VCEK_AND_VLEK,
+        now,
+    ) {
+        Err(SnpError::Validity(m)) => m,
+        other => panic!("expected a validity error at {now}, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_chain_certificate_is_checked_at_its_validity_boundaries() {
+    // The checks run ARK, then the intermediate, then the leaf, so the first
+    // certificate outside its period names the error. Each boundary second
+    // is accepted for that certificate (the error moves on to the next one)
+    // and the second beyond it rejects.
+    assert!(validity_error(ARK_NOT_BEFORE - 1).starts_with("ARK is not valid before"));
+    assert!(validity_error(ARK_NOT_BEFORE).starts_with("ASVK is not valid before"));
+    assert!(validity_error(ASVK_NOT_BEFORE - 1).starts_with("ASVK is not valid before"));
+    assert!(validity_error(ASVK_NOT_BEFORE).starts_with("VLEK is not valid before"));
+    assert!(validity_error(ARK_NOT_AFTER).starts_with("VLEK expired"));
+    assert!(validity_error(ARK_NOT_AFTER + 1).starts_with("ARK expired"));
+    // The ASVK outlives the ARK (2047 > 2045), so with AMD's real
+    // certificates its own expiry is never the first one reached.
+}
+
+#[test]
+fn the_leaf_cn_must_name_the_signing_key() {
+    // The VLEK's subject CN "SEV-VLEK" is at DER offset 362 (the issuer's
+    // "SEV-VLEK-Milan" is at 200). Change one byte of the subject's CN.
+    let mut der = VLEK_DER.to_vec();
+    assert_eq!(&der[362..370], b"SEV-VLEK");
+    der[369] = b'X';
+    let error = verify(
+        &report(),
+        ASVK_MILAN,
+        &pem(&der),
+        AcceptedSigningKeys::VCEK_AND_VLEK,
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SnpError::Endorsement(m)
+            if m.starts_with("leaf CN \"SEV-VLEX\" is not \"SEV-VLEK\"")),
+        "{error}"
+    );
+}
