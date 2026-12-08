@@ -9,7 +9,7 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 
 | # | Check | Evidence it reads | Trust root |
 |---|-------|-------------------|-----------|
-| 1 | **AMD chain** ARK→ASK→VCEK | `cert_chain` (or AMD KDS); the VCEK's TCB extensions (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`, and `fmcSPL` when present) must equal the report's `reported_tcb` and its `hwID` the report's `chip_id` | AMD root key (built into `sev`) |
+| 1 | **AMD chain** ARK→ASK→VCEK, or ARK→ASVK→VLEK when the caller accepts VLEK | the report's `KEY_INFO.SIGNING_KEY` names the key; `cert_chain` (or AMD KDS for a VCEK); the CNs match that key type and product, all three certificates are within their validity period, and the leaf's TCB extensions (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`, and `fmcSPL` when present) equal the report's `reported_tcb`; a VCEK's `hwID` must be the report's `chip_id`, a VLEK must carry a `csp_id` and no `hwID` | AMD root key (built into `sev`) |
 | 2 | **Report signature** | SNP report ECDSA P-384/SHA-384 over `to_bytes()[..0x2a0]` | the VCEK from (1) |
 | 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the envelope's nonce (the caller compares it with its own, see Usage) + served keyset digest |
 | 4 | **Reference measurement** | `measurement` / `host_data` equal exactly one signed `release_measurements` entry of `tee-measurements.json` (SNP; `report_version` too) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
@@ -20,10 +20,11 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 10 | **TCB minimum** | each SPL of each AMD-signed TCB version in the report (`reported_tcb`, `committed_tcb`, `launch_tcb`, `current_tcb`) is at least the signed `snp.tcb` minimum, component by component (a report carrying an `fmc` SPL in any of them fails closed: the reference format has no `fmc` minimum) | the signed `.well-known` docs (Ed25519) + the VCEK binding in (1) |
 | 11 | **Reference anti-rollback** | the signed reference's `schema` is `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is not after the verification time, and `version` is at least `--min-reference-version` | the signed `.well-known` docs (Ed25519) |
 | 12 | **Registry signature + anti-rollback** | every supplied registry revision verifies under the pinned key, on the SNP path too, before its chain and `--min-revision` floor are reported as verified | the signed `.well-known` docs (Ed25519) |
-| 13 | **TDX quote (Intel DCAP)** | the relayed backend's raw `quote`, with Intel collateral (`--tdx-collateral` or Intel PCS): PCK chain, both CRLs, QE report and attestation-key binding, quote signature, TCB info and QE identity signatures and validity, TCB status, TD attributes (DEBUG fails) | the Intel SGX Root CA built into the verifier (sha256 `44a0196b…74d3`) |
-| 14 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce`, the statement commits the keyset digest, the event log replays to RTMR0-3, and the relayed register and digest fields equal the quote's | the quote from (13) |
-| 15 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (13) matches an `active`, unrevoked entry of the selected registry record's `machine_identity` | the signed registry (Ed25519) + the quote from (13) |
+| 14 | **TDX quote (Intel DCAP)** | the relayed backend's raw `quote`, with Intel collateral (`--tdx-collateral` or Intel PCS): PCK chain, both CRLs, QE report and attestation-key binding, quote signature, TCB info and QE identity signatures and validity, TCB status, TD attributes (DEBUG fails) | the Intel SGX Root CA built into the verifier (sha256 `44a0196b…74d3`) |
+| 15 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce`, the statement commits the keyset digest, the event log replays to RTMR0-3, and the relayed register and digest fields equal the quote's | the quote from (14) |
+| 16 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (14) matches an `active`, unrevoked entry of the selected registry record's `machine_identity` | the signed registry (Ed25519) + the quote from (14) |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
+| 13 | **AMD revocation** | AMD's product CRL (from KDS, or `--amd-crl`) is signed by the pinned ARK, current (`thisUpdate ≤ now < nextUpdate`) and lists neither the ARK nor the intermediate (ASK or ASVK); a missing, stale or unauthenticated CRL is a FAIL | AMD root key (built into `sev`) |
 
 Every check **fails closed**: a mismatch, a malformed field, or an absent
 expected value is a FAIL, never a pass. TLS key custody is checked whenever
@@ -92,9 +93,17 @@ kubetee-attestation-verifier verify \
 
 `--kds=false` verifies **self-contained**: the chain + report signature come
 from the evidence's own `cert_chain` (which the gateway `1.110.2-kubetee.6`
-delivers as `[VCEK, ASK, ARK]`). This is the offline / air-gapped path and the
-one a third party should prefer — it trusts only AMD's root of trust (built
-into `sev`) and the evidence bytes.
+delivers as `[VCEK, ASK, ARK]`). This is the path a third party should prefer:
+it trusts only AMD's root of trust (built into `sev`) and the evidence bytes.
+AMD's CRL is still needed (see [AMD revocation](#amd-revocation-crl)): it is
+fetched from AMD KDS unless `--amd-crl FILE` supplies it, so a fully offline
+or air-gapped run passes `--amd-crl` with a CRL fetched beforehand:
+
+```bash
+curl -sS --tlsv1.2 -o genoa.crl https://kdsintf.amd.com/vcek/v1/Genoa/crl
+kubetee-attestation-verifier verify --evidence evidence.json --kds=false \
+  --amd-crl genoa.crl --reference reference.json ...
+```
 
 Exit code `0` = all checks PASS; `1` = at least one FAIL (each line prefixed
 `PASS ` / `FAIL ` / `SKIP `); `2` = usage / IO error.
@@ -154,11 +163,11 @@ kubetee-attestation-verifier verify \
 * No request is made when the selected record has no `machine_identity`, or
   when the envelope has no TDX relay. Such a run prints what it printed before
   (`UNPINNED tdx-machine-identity legacy registry record`).
-* `--tdx-collateral` always runs checks 13 and 14, with or without an identity
+* `--tdx-collateral` always runs checks 14 and 15, with or without an identity
   record.
 * `--tdx-nonce HEX` names the nonce the backend quote was minted for, when it
   is not the envelope's own `nonce`. The default is the envelope's nonce, so a
-  quote copied from another request fails check 14.
+  quote copied from another request fails check 15.
 * `--tdx-accept-tcb-status STATUS` (repeatable) accepts one more Intel TCB
   status, for example `SWHardeningNeeded`. The default accepts `UpToDate`
   only. `Revoked` cannot be accepted.
@@ -197,16 +206,146 @@ The reference checks are strict on purpose:
   reference-anti-rollback`. That FAIL is transient: collect again once the
   edge has the current document.
 
-Not checked: VCEK revocation (AMD's CRL), VLEK-signed reports, the guest's
-`family_id`/`image_id`/`guest_svn`, `platform_info` (SMT, TSME and the other
-platform flags), and any TCB component the reference does not publish a
-minimum for.
+Not checked: the guest's `family_id`/`image_id`/`guest_svn`, `platform_info`
+(SMT, TSME and the other platform flags), and any TCB component the reference
+does not publish a minimum for. No revocation of an individual VCEK or VLEK
+is checked: by AMD's key usage and the CRLs it serves, its CRLs cover only
+the certificates the ARK issues (see [AMD revocation](#amd-revocation-crl)).
+An older CRL that is still before its `nextUpdate` passes: there is no
+CRL-number floor. A chip-secret VCEK (`SIGNING_KEY` 2) and a VLEK on Turin or
+later are refused, not verified. With VLEK accepted, any cloud provider's VLEK
+passes: the verdict prints its `csp_id`, and nothing compares it with an
+expected provider. VLEK is tested against sample evidence only and has not
+been exercised against live KubeTEE hardware. No VLEK-signed report has passed
+the full `verify()` or CLI path.
 
 Diagnostics — see the KDS query + the 672-byte signed body:
 
 ```bash
 kubetee-attestation-verifier inspect evidence.json
 ```
+
+## AMD revocation (CRL)
+
+AMD's documents, read 2026-12-08 (checksums of the PDFs in the pull request
+that added this check):
+
+* AMD 57230 rev 1.05 (VCEK Certificate and KDS Interface Specification,
+  September 2026), Table 6 and §4.3, and AMD 58369 rev 0.10 (VLEK Certificate
+  Definition), §2.2: the CRL is served at
+  `https://kdsintf.amd.com/{vcek,vlek}/v1/{product}/crl`, DER, "as per RFC
+  5280". On 2026-12-08 the `vcek` and `vlek` paths served byte-identical CRLs
+  for each product: one CRL per ARK.
+* The ARK's key usage is "Certificate Signing, Off-line CRL Signing, CRL
+  Signing"; the ASK's and the ASVK's is "Certificate Signing" only (57230
+  Tables 7 and 8, 58369 Tables 6 and 7). So the CRL is signed by the ARK and,
+  under RFC 5280, covers what the ARK issues: the ASK and ASVK intermediates.
+  The served CRLs bear this out: issuer `CN=ARK-{product}`, and the only
+  revoked entry in any of them is Genoa serial `0x020001`, the Genoa ASK
+  replaced in 2022 by the current `0x020002`.
+* Inferred from that key usage and from the CRLs served, not stated by AMD
+  in these words: no AMD CRL covers an individual VCEK or VLEK, since the
+  certificates that issue them (ASK, ASVK) cannot sign CRLs and AMD documents
+  no other CRL.
+  (57230 Table 9 also gives a VCEK's serial number as zero; the VCEKs KDS
+  serves today carry random 20-byte serials, the VLEK sample's is zero.) A
+  vulnerable VCEK or VLEK is retired through the TCB instead: check 10.
+
+What the verifier does (`src/revocation.rs`), every step fail-closed:
+
+1. The CRL decodes as a v2 `CertificateList` with no trailing bytes.
+2. Both signature algorithm identifiers are exactly RSASSA-PSS with SHA-384,
+   MGF1-SHA-384 and a 48-byte salt, the one algorithm AMD uses.
+3. Its issuer is the subject of the ARK the chain was pinned to, and its
+   signature verifies under that built-in ARK. A CRL for another product
+   fails here.
+4. `thisUpdate ≤ now < nextUpdate`, at the same verification time as every
+   other check (`--now-iso`, default wall clock). A CRL without `nextUpdate`
+   fails. AMD's CRLs are valid for about six weeks. An older CRL still
+   before its `nextUpdate` passes even after AMD has published a newer one:
+   there is no CRL-number floor, so an `--amd-crl` file can be up to that
+   old.
+5. Any critical CRL or entry extension fails (none is processed).
+6. Neither the ARK's nor the intermediate's serial is listed, whatever the
+   reason code.
+
+A revocation failure marks the AMD report unverified, like a chain failure:
+the checks that read the report (machine identity, the EAR) do not run on it.
+
+**When the CRL cannot be fetched**, `amd-revocation` FAILS
+(`FAIL amd-revocation: no AMD CRL: AMD KDS CRL fetch failed (...); supply
+--amd-crl FILE for offline use (fail-closed)`) and the verdict fails. There is
+no flag that skips the check: an unreachable KDS during an attack would
+otherwise turn revocation off. For offline and air-gapped use, fetch the CRL
+beforehand and pass `--amd-crl FILE` (DER, or PEM `X509 CRL`); it is checked
+exactly like a fetched one, so it must be current. Library callers pass
+`VerifyInput::amd_crl` (`AmdCrlInput::Der` or `AmdCrlInput::Unavailable`); the
+library never makes a network call. The lower-level `verify_snp*` and
+`verify_chain` functions do **not** check revocation: pass the result of
+`verify_snp_endorsed` or `verify_snp_from_envelope` to
+`revocation::check_endorsement`, or call `verify()`, which runs both.
+
+**TLS:** AMD documents the KDS interface as "using TLS 1.2" (57230 Chapter 4),
+and on 2026-12-08 `kdsintf.amd.com` refused a TLS 1.3-only handshake with a
+`protocol_version` alert. The verifier's one network client (`src/kds.rs`)
+therefore allows TLS 1.2, for that host only: it refuses any other host, plain
+HTTP and redirects. The CRL and the certificates carry their own signatures,
+so the transport is not what authenticates them. A response body over 1 MiB
+is refused. A `429 Too Many Requests` is retried once after its `Retry-After`
+(57230 Chapter 4 asks clients to honor it), 10 seconds when the header is
+absent; a `Retry-After` over 30 seconds, or one that is a date, fails the
+fetch instead of stalling.
+
+## VLEK-signed reports
+
+A VLEK (Versioned Loaded Endorsement Key) is AMD's alternative to the VCEK: it
+is derived from a seed AMD holds for a cloud provider, not from the chip, and
+the provider loads it into the firmware (SNP ABI 56860 rev 1.60, §3.7). The
+report's `KEY_INFO` (56860 Table 27, offset 48h) bits 4:2 `SIGNING_KEY` say
+which key signed: 0 VCEK, 1 VLEK, 2 chip-secret VCEK, 3 to 6 reserved, 7 none.
+
+* **Opt-in.** A caller accepts VLEK-signed evidence only by asking for it:
+  `--accept-signing-key vcek,vlek` (or `vlek` alone), or
+  `VerifyInput::accepted_signing_keys`. The default is VCEK only, so a
+  VLEK-signed report fails for existing callers. The verdict names the key:
+  `PASS amd-signing-key VLEK csp_id "..." (accepted: VCEK, VLEK)`.
+* `KEY_INFO` must name a VCEK or a VLEK: a chip-secret VCEK (its chain comes
+  from the SNP ABI, not KDS), `SIGNING_KEY` 7 or a reserved value, a set
+  `MASK_CHIP_KEY` (the report is then unsigned) and set reserved bits all
+  fail.
+* The chain is ARK → ASVK → VLEK for the product (58369 Table 5). The ARK is
+  pinned to `sev`'s built-in AMD roots as for a VCEK; the ASVK's CN must be
+  `SEV-VLEK-{product}` and the leaf's `SEV-VLEK`, so an ASVK cannot stand in
+  for an ASK, nor a VLEK for a VCEK (the same ARK signs both intermediates).
+  In the evidence's `cert_chain` the leaf is labelled `VLEK` and the
+  intermediate `ASVK` or `ASK` (the GHCB certificate table carries the ASVK
+  under the ASK entry); any other or repeated label fails.
+* The VLEK must certify the report (58369 Table 9): `structVersion` 0,
+  `productName` the product, `blSPL`/`teeSPL`/`snpSPL`/`ucodeSPL` equal to
+  the report's `reported_tcb`, no FMC SPL, a `csp_id`, and no `hwID` (a VLEK
+  is not chip-bound). AMD defines that layout for Milan and Genoa only, so a
+  VLEK on Turin or later fails until AMD publishes one.
+* Every later check is the same as for a VCEK: report signature, guest
+  policy, VMPL, TCB minimum, measurement, CHIP_ID identity and revocation
+  (the ASVK's serial against the product CRL).
+* AMD KDS does not serve VLEK certificates to verifiers, so a VLEK report is
+  always verified from the evidence's `cert_chain` (or `--ark/--asvk/--vlek`).
+
+VLEK is tested against sample evidence only and has not been exercised against
+live KubeTEE hardware. The sample is the VLEK-signed Milan report and VLEK
+certificate published by the Confidential Containers Trustee project, with
+AMD's Milan ASVK from KDS (`tests/fixtures/amd/SOURCES.md`). KubeTEE's own SNP
+hosts sign with the VCEK.
+
+No VLEK-signed report has passed the full `verify()` or CLI path. The sample
+VLEK expired on 2025-12-10, and the oldest AMD CRL on file starts on
+2026-11-24 (no archived Milan CRL from the VLEK's validity period was found).
+So `tests/vlek.rs` runs the sample through `verify()` at 2025-06-01: the chain
+passes and names the VLEK, and the verdict then fails on `amd-revocation`
+because the CRL is not yet valid. The ASVK's CRL lookup is tested on the
+sample's real endorsement against AMD's real Milan CRL
+(`tests/amd_revocation.rs`), not inside a passing verdict. The CLI has not
+been run on a VLEK-signed report.
 
 ## SNP release membership
 
@@ -563,6 +702,17 @@ and `tests/cli_tdx_identity.rs` verify them and show that a flipped quote byte,
 a wrong nonce, altered InitData, an altered event log, a PCK chain spliced in
 from the other machine, tampered TCB info, QE identity, CRLs and root, a DEBUG
 attribute and a missing keyset each fail for their own reason.
+
+`tests/fixtures/amd/` holds AMD's Milan, Genoa and Turin CRLs and ASVKs from
+KDS and the Trustee project's VLEK-signed sample report, with their sources
+and sha256 in `tests/fixtures/amd/SOURCES.md`. `tests/amd_revocation.rs`,
+`tests/vlek.rs` and `tests/cli_amd_revocation.rs` cover every reject path the
+real vectors can reach; `src/revocation.rs` unit-tests the two a validly
+signed AMD CRL cannot carry (no `nextUpdate`, a critical extension) over the
+real Genoa CRL with one decoded field changed. No AMD-signed certificate with
+a revoked serial is available, so the revoked-intermediate path is tested
+with AMD's real Genoa entry (`0x020001`) at the CRL lookup, and the chain
+wiring with the current serials.
 
 ## Related
 

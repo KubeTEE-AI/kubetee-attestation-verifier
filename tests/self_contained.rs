@@ -68,6 +68,8 @@ fn v4_verify_passes_self_contained() {
         ark_pem: None,
         ask_pem: None,
         vcek_pem: None,
+        accepted_signing_keys: Default::default(),
+        amd_crl: kv::AmdCrlInput::Der(include_bytes!("fixtures/amd/crl_genoa.der")),
         snp_reference: Some(&reference),
         registry: None,
         tdx_collateral: None,
@@ -79,7 +81,8 @@ fn v4_verify_passes_self_contained() {
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
         signing_key_b64url: Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
-        now_iso: None,
+        // Fixed: the frozen AMD CRL (fixtures/amd) is current until 2027-01-09.
+        now_iso: Some("2026-12-08T00:00:00Z"),
     };
     let verdict = kv::verify(&input);
     let report = verdict.report();

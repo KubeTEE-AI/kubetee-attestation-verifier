@@ -112,6 +112,8 @@ fn run(evidence: &str, registry: &str, extra: &[&str]) -> Output {
             &fixture_path("vcek_v11.pem"),
             "--registry",
             registry,
+            "--amd-crl",
+            &fixture_path("amd/crl_genoa.der"),
             "--now-iso",
             tdx::NOW,
         ])

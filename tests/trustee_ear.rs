@@ -128,6 +128,8 @@ fn run_raw(
         ark_pem: Some(ARK),
         ask_pem: Some(ASK),
         vcek_pem: Some(VCEK),
+        accepted_signing_keys: Default::default(),
+        amd_crl: kv::AmdCrlInput::Der(include_bytes!("fixtures/amd/crl_genoa.der")),
         snp_reference: Some(&reference),
         registry: None,
         tdx_collateral: None,
@@ -166,7 +168,7 @@ fn assert_ear_rejected(verdict: &kv::Verdict) {
 
 #[test]
 fn absent_appraisal_remains_optional() {
-    let verdict = run(None, None, None);
+    let verdict = run(None, None, Some(NOW));
     let report = verdict.report();
     assert!(
         common::only_v11_capture_age_failures(&report)
@@ -396,7 +398,18 @@ fn missing_malformed_expired_and_future_times_reject() {
         Some(jwks(TEST_SEED, None)),
         Some("not-a-time"),
     );
-    assert_ear_rejected(&verdict);
+    // A malformed verification time now fails the AMD chain first (the
+    // certificate-validity and CRL checks need the time), so the EAR is never
+    // read: the verdict still fails closed, earlier.
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains(
+                "FAIL amd-chain: certificate validity: verification time \"not-a-time\" is not RFC 3339 (fail-closed)"
+            )
+            && report.contains("SKIP trustee-ear amd-report-unverified"),
+        "a malformed verification time must fail closed:\n{report}"
+    );
 }
 
 #[test]
@@ -644,6 +657,11 @@ fn verifier_command(evidence_name: &str) -> Command {
         "--evidence",
         &fixture_path(evidence_name),
         "--kds=false",
+        "--amd-crl",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/amd/crl_genoa.der"
+        ),
         "--ark",
         &fixture_path("ark.pem"),
         "--ask",

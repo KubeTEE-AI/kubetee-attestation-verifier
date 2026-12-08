@@ -135,6 +135,8 @@ fn v2_step5_dispatch_requires_key_possession() {
         ark_pem: None,
         ask_pem: None,
         vcek_pem: None,
+        accepted_signing_keys: Default::default(),
+        amd_crl: kv::AmdCrlInput::Der(include_bytes!("fixtures/amd/crl_genoa.der")),
         snp_reference: None,
         registry: None,
         tdx_collateral: None,
@@ -146,7 +148,8 @@ fn v2_step5_dispatch_requires_key_possession() {
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
         signing_key_b64url: None,
-        now_iso: None,
+        // Fixed: the frozen AMD CRL (fixtures/amd) is current until 2027-01-09.
+        now_iso: Some("2026-12-08T00:00:00Z"),
     };
     let report = kv::verify(&input).report();
     assert!(

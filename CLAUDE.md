@@ -6,9 +6,9 @@ Guidance for Claude Code (and any contributor) in this public repository.
 
 An independent, **fail-closed** Rust verifier for the KubeTEE TEE attestation envelope. A third party (Chutes, SayGM, gm-miner, an auditor) runs it to check a KubeTEE gateway's evidence without trusting any KubeTEE-owned endpoint. `README.md`, "What it proves", lists the checks and their trust roots.
 
-- `src/`: the library and the CLI (`main.rs`); `snp.rs` (report, AMD chain), `kds.rs` (optional AMD KDS fetch), `registry.rs` (signed `.well-known` references, anti-rollback), `binding.rs`, `envelope.rs`, `ear.rs`, `tdx_identity.rs`, `tdx_dcap.rs` (Intel DCAP quote verification through `dcap-qvl`, evidence binding), `intel_pcs.rs` (optional Intel PCS collateral fetch); `src/bin/snp-report-bytes.rs` is a diagnostic.
+- `src/`: the library and the CLI (`main.rs`); `snp.rs` (report, AMD chain, VCEK/VLEK), `revocation.rs` (AMD product CRL), `kds.rs` (AMD KDS fetch; TLS 1.2 allowed for `kdsintf.amd.com` only), `registry.rs` (signed `.well-known` references, anti-rollback), `binding.rs`, `envelope.rs`, `ear.rs`, `tdx_identity.rs`, `tdx_dcap.rs` (Intel DCAP quote verification through `dcap-qvl`, evidence binding), `intel_pcs.rs` (Intel PCS collateral fetch, TLS 1.3 minimum); `kds.rs` and `intel_pcs.rs` are the only network clients; `src/bin/snp-report-bytes.rs` is a diagnostic.
 - `kubetee-ea/`: workspace member, RFC 9261 exported authenticators.
-- `tests/`: offline suites over frozen live captures and corrupted variants. No network at test time.
+- `tests/`: offline suites over frozen live captures and corrupted variants. No network at test time: CLI tests pass `--amd-crl` and a fixed `--now-iso` (the frozen CRLs go stale on 2027-01-09). Vector sources: `tests/fixtures/amd/SOURCES.md`.
 - Downstream: the `kubetee-attestation-verification` skill in `KubeTEE-AI/kubetee-skills` builds this repo **at a pinned commit**. A change here reaches clients only when that pin moves.
 
 ## Build and test
@@ -28,7 +28,7 @@ Build the binary with `cargo build --release` (not a CI step).
 ## Hard rules
 
 - **Fail closed.** A mismatch, a malformed field or an absent expected value is a FAIL, never a pass or a warning. SKIP is only for a check whose input is optional and absent (for example `trustee-ear` with no EAR), and it says so. Every new check gets a negative test that goes red without the fix.
-- **AMD is SEV-SNP only.** Never accept legacy SEV or SEV-ES evidence, and never reuse Intel DCAP report-data rules for SNP. Do not claim VLEK support until it is implemented and tested.
+- **AMD is SEV-SNP only.** Never accept legacy SEV or SEV-ES evidence, and never reuse Intel DCAP report-data rules for SNP. VLEK is opt-in (`--accept-signing-key`, default VCEK only) and tested against sample evidence only; never claim it was exercised on live KubeTEE hardware until it has been. The AMD CRL check has no skip: a CRL that cannot be obtained is a FAIL.
 - An HTTP 200, a dependency declaration or an unsigned summary is not verification. Report signature, nonce binding, TLS key possession and the measured policy are checked together.
 - **Trust roots stay pinned.** The built-in reference signing key (`DEFAULT_SIGNING_KEY_B64URL`) and the AMD roots in `sev` change only in a reviewed PR that says why. No default-allow, no fallback to an unsigned reference.
 - **Fixtures carry no secrets.** Frozen captures are public evidence. Keys made for tests are throwaway and marked as such; never commit a real private key, token or admin credential.

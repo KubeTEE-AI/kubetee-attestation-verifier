@@ -27,6 +27,8 @@ fn report(env: &kv::Envelope, leaf: Option<&[u8]>, require_guest_tls_key: bool) 
         ark_pem: None,
         ask_pem: None,
         vcek_pem: None,
+        accepted_signing_keys: Default::default(),
+        amd_crl: kv::AmdCrlInput::Der(include_bytes!("fixtures/amd/crl_genoa.der")),
         snp_reference: None,
         registry: None,
         tdx_collateral: None,
@@ -37,7 +39,8 @@ fn report(env: &kv::Envelope, leaf: Option<&[u8]>, require_guest_tls_key: bool) 
         tls_leaf_der: leaf,
         tls_domain: DOMAIN,
         signing_key_b64url: None,
-        now_iso: None,
+        // Fixed: the frozen AMD CRL (fixtures/amd) is current until 2027-01-09.
+        now_iso: Some("2026-12-08T00:00:00Z"),
         require_guest_tls_key,
     };
     kv::verify(&input).report()

@@ -6,7 +6,10 @@
 //! trusting any KubeTEE-owned endpoint:
 //!
 //!   1. **AMD chain** — ARK→ASK→VCEK from AMD KDS (or the envelope's
-//!      `cert_chain`), checked against AMD's root of trust.
+//!      `cert_chain`), or ARK→ASVK→VLEK from the envelope when the caller
+//!      accepts VLEK (default: VCEK only), checked against AMD's root of
+//!      trust; then **AMD revocation**: the product CRL, signed by the pinned
+//!      ARK and current, must not list the ARK or the intermediate.
 //!   2. **Report signature** — the SNP report's ECDSA P-384/SHA-384 signature
 //!      over `to_bytes()[..0x2a0]`, verified against the VCEK.
 //!   3. **Request binding** — `report_data` == `SHA-384(tag ‖ framed(pkix) ‖
@@ -52,6 +55,7 @@ pub mod exported_authenticator;
 pub mod intel_pcs;
 pub mod kds;
 pub mod registry;
+pub mod revocation;
 pub mod snp;
 pub mod tdx_dcap;
 pub mod tdx_identity;
@@ -73,10 +77,23 @@ pub use registry::{
     tdx_regs, transition_hash, verify_chain_links, verify_deployment_config, verify_history,
     verify_registry_signature,
 };
+pub use revocation::{CrlError, VerifiedCrl, check_endorsement, verify_amd_crl};
 pub use snp::{
-    SnpError, build_chain, chain_from_envelope, kds_product, verify_chain, verify_report_signature,
-    verify_snp, verify_snp_from_chain,
+    AcceptedSigningKeys, AmdSigningKey, EnvelopeEndorsement, SnpError, SnpVerified, build_chain,
+    chain_from_envelope, endorsement_from_envelope, kds_product, report_signing_key, verify_chain,
+    verify_report_signature, verify_snp, verify_snp_endorsed, verify_snp_from_chain,
+    verify_snp_from_envelope,
 };
+
+/// The AMD product CRL a verification is checked against.
+#[derive(Debug, Clone, Copy)]
+pub enum AmdCrlInput<'a> {
+    /// The DER CRL, as fetched from AMD KDS or supplied by the operator.
+    Der(&'a [u8]),
+    /// No CRL could be obtained; the reason is reported and the AMD
+    /// revocation check FAILS (there is no unchecked pass).
+    Unavailable(&'a str),
+}
 pub use tdx_identity::{
     TDX_IDENTITY_CAPTURE_SOURCE, TDX_MACHINE_IDENTITY_SCHEMA, TDX_PLATFORM_INSTANCE_ID_TYPE,
     TdxActiveIdentity, TdxCollateralVerifier, TdxIdentityCapture, TdxIdentityMatch,
@@ -121,8 +138,17 @@ pub struct VerifyInput<'a> {
     /// report chain is derived from the envelope's own `cert_chain` (the
     /// self-contained path the gateway `1.110.2-kubetee.6` evidence supports).
     pub ark_pem: Option<&'a str>,
+    /// The intermediate: the ASK (VCEK chain) or the ASVK (VLEK chain).
     pub ask_pem: Option<&'a str>,
+    /// The leaf: the VCEK or the VLEK.
     pub vcek_pem: Option<&'a str>,
+    /// The AMD signing keys this caller accepts. `Default` is VCEK only: a
+    /// VLEK-signed report fails unless the caller opts in.
+    pub accepted_signing_keys: AcceptedSigningKeys,
+    /// AMD's product CRL (signed by the ARK). Required: without it, or when
+    /// it does not verify or is stale, the AMD revocation check FAILS and the
+    /// report counts as unverified for every later check.
+    pub amd_crl: AmdCrlInput<'a>,
     /// The signed SNP reference doc (`tee-measurements.json`).
     pub snp_reference: Option<&'a serde_json::Value>,
     /// The signed TDX registry doc (`tee-measurements-registry.json`).
@@ -273,6 +299,30 @@ fn verify_tdx_relay(
     }
 }
 
+/// The AMD revocation check over an endorsed report: verify the CRL against
+/// the pinned ARK, then look up the ARK's and the intermediate's serials.
+fn amd_revocation(
+    crl: AmdCrlInput<'_>,
+    verified: &SnpVerified,
+    now_unix: u64,
+) -> Result<String, CrlError> {
+    let der = match crl {
+        AmdCrlInput::Der(der) => der,
+        AmdCrlInput::Unavailable(reason) => return Err(CrlError::Unavailable(reason.to_string())),
+    };
+    let crl = revocation::check_endorsement(der, verified, now_unix)?;
+    let intermediate = verified.signing_key.intermediate();
+    Ok(format!(
+        "PASS amd-revocation ARK-{} CRL number {} thisUpdate {} nextUpdate {}: ARK {} and {intermediate} {} not revoked",
+        crl.product,
+        crl.crl_number.as_deref().unwrap_or("absent"),
+        crl.this_update_text,
+        crl.next_update_text,
+        hex::encode(&verified.ark_serial),
+        hex::encode(&verified.intermediate_serial),
+    ))
+}
+
 pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     let mut lines = Vec::new();
     let fail = |lines: &mut Vec<String>, msg: String| {
@@ -300,17 +350,82 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     }
 
     // (1)+(2) AMD chain + report signature. Prefer explicit PEMs (AMD KDS /
-    // offline), else self-contained: derive ARK/ASK/VCEK from the envelope's
-    // own `cert_chain` (gateway 1.110.2-kubetee.6 delivers the full chain).
-    let snp_result = match (input.ark_pem, input.ask_pem, input.vcek_pem) {
-        (Some(a), Some(s), Some(v)) => snp::verify_snp(&input.envelope.snp, a, s, v),
-        _ => snp::verify_snp_from_chain(&input.envelope.snp, &input.envelope.cert_chain),
+    // offline), else self-contained: derive the chain from the envelope's own
+    // `cert_chain` (gateway 1.110.2-kubetee.6 delivers the full chain). The
+    // verification time is the one every other check uses.
+    let now_unix =
+        time::OffsetDateTime::parse(&now, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .and_then(|t| u64::try_from(t.unix_timestamp()).ok());
+    let snp_result = match now_unix {
+        None => Err(snp::SnpError::Validity(format!(
+            "verification time {now:?} is not RFC 3339 (fail-closed)"
+        ))),
+        Some(now_unix) => match (input.ark_pem, input.ask_pem, input.vcek_pem) {
+            (Some(a), Some(s), Some(v)) => snp::verify_snp_endorsed(
+                &input.envelope.snp,
+                a,
+                s,
+                v,
+                input.accepted_signing_keys,
+                now_unix,
+            ),
+            _ => snp::verify_snp_from_envelope(
+                &input.envelope.snp,
+                &input.envelope.cert_chain,
+                input.accepted_signing_keys,
+                now_unix,
+            ),
+        },
     };
-    let snp_verified = snp_result.is_ok();
-    match snp_result {
-        Ok(()) => lines.push("PASS amd-chain ark->ask->vcek + report-signature".to_string()),
-        Err(e) => fail(&mut lines, format!("amd-chain: {e}")),
-    }
+    let endorsed = match snp_result {
+        Ok(verified) => {
+            let path = match verified.signing_key {
+                AmdSigningKey::Vcek => "ark->ask->vcek",
+                AmdSigningKey::Vlek => "ark->asvk->vlek",
+            };
+            lines.push(format!(
+                "PASS amd-chain {path} + report-signature ({}, signing key {})",
+                verified.product, verified.signing_key
+            ));
+            let csp = verified
+                .csp_id
+                .as_deref()
+                .map(|c| format!(" csp_id {c:?}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "PASS amd-signing-key {}{csp} (accepted: {})",
+                verified.signing_key, input.accepted_signing_keys
+            ));
+            Some(verified)
+        }
+        Err(e) => {
+            fail(&mut lines, format!("amd-chain: {e}"));
+            None
+        }
+    };
+
+    // (1b) AMD revocation: the product CRL, signed by the pinned ARK, must be
+    // current and must not list the ARK or the intermediate (ASK/ASVK). A
+    // revoked, stale, unauthenticated or missing CRL leaves the report
+    // unverified for every check below.
+    let snp_verified = match (&endorsed, now_unix) {
+        (Some(verified), Some(now_unix)) => match amd_revocation(input.amd_crl, verified, now_unix)
+        {
+            Ok(line) => {
+                lines.push(line);
+                true
+            }
+            Err(e) => {
+                fail(&mut lines, format!("amd-revocation: {e}"));
+                false
+            }
+        },
+        _ => {
+            lines.push("SKIP amd-revocation amd-chain-unverified".to_string());
+            false
+        }
+    };
 
     // Optional boot EAR: absence changes nothing; presence requires an
     // externally pinned AS policy. Never use the token to waive a failed AMD
