@@ -17,7 +17,7 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 6 | **Machine identity (CHIP_ID)** | SNP report `chip_id` matches an `active` entry in the signed `attestation.machine_identity` allowlist (`kubetee.snp-instance-identities/1`) | the signed `.well-known` docs (Ed25519) |
 | 8 | **Guest policy** | the report's `policy` equals the signed `snp.policy.guest_policy`, whose descriptive fields must agree with its bits; the debug (bit 19) and migration-agent (bit 18) bits must be clear even without a reference | the signed `.well-known` docs (Ed25519) + the AMD report signature |
 | 9 | **VMPL** | the report's `vmpl` is 0 and equals the signed `snp.vmpl` | the signed `.well-known` docs (Ed25519) + the AMD report signature |
-| 10 | **TCB minimum** | each SPL of the report's `reported_tcb` is at least the signed `snp.tcb` minimum (a report carrying an `fmc` SPL fails closed: the reference format has no `fmc` minimum) | the signed `.well-known` docs (Ed25519) + the VCEK binding in (1) |
+| 10 | **TCB minimum** | each SPL of each AMD-signed TCB version in the report (`reported_tcb`, `committed_tcb`, `launch_tcb`, `current_tcb`) is at least the signed `snp.tcb` minimum, component by component (a report carrying an `fmc` SPL in any of them fails closed: the reference format has no `fmc` minimum) | the signed `.well-known` docs (Ed25519) + the VCEK binding in (1) |
 | 11 | **Reference anti-rollback** | the signed reference's `schema` is `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is not after the verification time, and `version` is at least `--min-reference-version` | the signed `.well-known` docs (Ed25519) |
 | 12 | **Registry signature + anti-rollback** | every supplied registry revision verifies under the pinned key, on the SNP path too, before its chain and `--min-revision` floor are reported as verified | the signed `.well-known` docs (Ed25519) |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
@@ -142,9 +142,25 @@ line and pass it back next time, so an older, validly signed reference served
 again fails. It needs the reference signature check (it fails closed with
 `--no-reference-signature`).
 
+The guest-policy, VMPL and TCB lines say `signed` only when the reference's
+signature verified against the pinned key. With a reference whose signature
+failed, or `--no-reference-signature`, they name it `unauthenticated
+reference` instead.
+
+The reference checks are strict on purpose:
+
+* `snp.policy` must have exactly its six published keys and `snp.tcb` exactly
+  its five. If the signed document gains a key, every client at this version
+  fails `snp-guest-policy` or `snp-tcb-minimum` until it is updated.
+* `--min-reference-version` is a floor, so a CDN edge that still serves
+  version N-1 after a client accepted version N gives a `FAIL
+  reference-anti-rollback`. That FAIL is transient: collect again once the
+  edge has the current document.
+
 Not checked: VCEK revocation (AMD's CRL), VLEK-signed reports, the guest's
-`family_id`/`image_id`/`guest_svn`, and any TCB component the reference does
-not publish a minimum for.
+`family_id`/`image_id`/`guest_svn`, `platform_info` (SMT, TSME and the other
+platform flags), and any TCB component the reference does not publish a
+minimum for.
 
 Diagnostics — see the KDS query + the 672-byte signed body:
 

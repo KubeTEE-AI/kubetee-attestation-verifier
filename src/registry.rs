@@ -1089,14 +1089,18 @@ pub struct SnpTcbMinimum {
     pub microcode: u8,
 }
 
-/// Compare the report's `reported_tcb` with the signed minimum `snp.tcb`.
+/// Compare every TCB version in the report with the minimum `snp.tcb`.
 ///
 /// `reported_tcb` is the TCB the VCEK was derived for, and
 /// `snp::verify_vcek_binds_report` has bound it to the certificate, so a
-/// platform cannot raise it above what its firmware runs. The reference must
-/// carry exactly `source`, `bootloader`, `tee`, `snp` and `microcode`; each
-/// SPL of the report must be at least the minimum. A report that carries an
-/// `fmc` SPL (Turin) fails closed: the reference format has no minimum for it.
+/// platform cannot raise it above what its firmware runs. `committed_tcb`,
+/// `launch_tcb` and `current_tcb` are covered by the same AMD signature and
+/// are held to the same minimum: a guest launched under older firmware and
+/// then hot-updated has a `launch_tcb` below it. The reference must carry
+/// exactly `source`, `bootloader`, `tee`, `snp` and `microcode`; each SPL of
+/// each TCB version must be at least the minimum, compared component by
+/// component. A report that carries an `fmc` SPL (Turin) in any of them fails
+/// closed: the reference format has no minimum for it.
 pub fn match_snp_tcb_minimum(
     report: &SnpReport,
     reference: &serde_json::Value,
@@ -1140,41 +1144,47 @@ pub fn match_snp_tcb_minimum(
         snp: spl("snp")?,
         microcode: spl("microcode")?,
     };
-    let reported = report.reported_tcb;
-    if reported.fmc.is_some() {
-        return Err(platform_error(
-            "snp-tcb-minimum",
-            "report reported_tcb carries an fmc SPL but the reference publishes no fmc minimum (fail-closed)",
-        ));
-    }
-    let present = |value: Option<u8>, key: &str| -> Result<u8, RegistryError> {
-        value.ok_or_else(|| {
-            platform_error(
-                "snp-tcb-minimum",
-                format!("report reported_tcb has no {key}"),
-            )
-        })
-    };
-    let pairs = [
-        (
-            "bootloader",
-            present(reported.bootloader, "bootloader")?,
-            minimum.bootloader,
-        ),
-        ("tee", reported.tee, minimum.tee),
-        ("snp", reported.snp, minimum.snp),
-        (
-            "microcode",
-            present(reported.microcode, "microcode")?,
-            minimum.microcode,
-        ),
+    let versions = [
+        ("reported_tcb", report.reported_tcb),
+        ("committed_tcb", report.committed_tcb),
+        ("launch_tcb", report.launch_tcb),
+        ("current_tcb", report.current_tcb),
     ];
-    for (key, got, floor) in pairs {
-        if got < floor {
+    for (name, tcb) in versions {
+        if tcb.fmc.is_some() {
             return Err(platform_error(
                 "snp-tcb-minimum",
-                format!("report reported_tcb {key} {got} is below the signed minimum {floor}"),
+                format!(
+                    "report {name} carries an fmc SPL but the reference publishes no fmc minimum (fail-closed)"
+                ),
             ));
+        }
+        let present = |value: Option<u8>, key: &str| -> Result<u8, RegistryError> {
+            value.ok_or_else(|| {
+                platform_error("snp-tcb-minimum", format!("report {name} has no {key}"))
+            })
+        };
+        let pairs = [
+            (
+                "bootloader",
+                present(tcb.bootloader, "bootloader")?,
+                minimum.bootloader,
+            ),
+            ("tee", tcb.tee, minimum.tee),
+            ("snp", tcb.snp, minimum.snp),
+            (
+                "microcode",
+                present(tcb.microcode, "microcode")?,
+                minimum.microcode,
+            ),
+        ];
+        for (key, got, floor) in pairs {
+            if got < floor {
+                return Err(platform_error(
+                    "snp-tcb-minimum",
+                    format!("report {name} {key} {got} is below the minimum {floor}"),
+                ));
+            }
         }
     }
     Ok(minimum)

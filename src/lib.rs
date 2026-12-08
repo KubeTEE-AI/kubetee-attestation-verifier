@@ -256,6 +256,9 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         Ok(_) => lines.push("PASS deployment-config sha384(initdata_toml) binds SNP host_data and any TDX mrconfigid".into()),
         Err(e) => fail(&mut lines, format!("deployment-config: {e}")),
     }
+    // Whether a pinned key authenticated the reference; the platform lines
+    // below say "signed" only then.
+    let mut reference_authenticated = false;
     if let Some(reference) = input.snp_reference {
         // Authenticate the expectation document BEFORE extracting any machine
         // identity from it: a policy=required identity pin must come from a
@@ -272,7 +275,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         }
         let identity_present = reference.pointer("/attestation/machine_identity").is_some()
             || reference.pointer("/attestation/machine_custody").is_some();
-        let reference_authenticated = matches!(&signature_check, Some(Ok(())));
+        reference_authenticated = matches!(&signature_check, Some(Ok(())));
         // The document's own version, status and not_before, read only from
         // an authenticated document. A caller-supplied floor cannot be
         // honoured against a document no pinned key authenticated.
@@ -384,18 +387,27 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     // with or without a reference, and a reference adds the exact signed
     // policy and the signed TCB minimum.
     let report = &input.envelope.snp;
+    // A reference no pinned key authenticated (its signature failed, or
+    // --no-reference-signature) is named as such, never as "signed".
+    let source = if reference_authenticated {
+        "signed"
+    } else {
+        "unauthenticated reference"
+    };
     match registry::check_snp_guest_invariants(report) {
         Err(e) => fail(&mut lines, rejection(&e)),
         Ok(()) => match input.snp_reference {
             Some(reference) => {
                 match registry::match_snp_guest_policy(report, reference) {
                     Ok(policy) => lines.push(format!(
-                        "PASS snp-guest-policy 0x{policy:016x} equals the signed guest_policy; debug and migrate_ma disabled"
+                        "PASS snp-guest-policy 0x{policy:016x} equals the {source} guest_policy; debug and migrate_ma disabled"
                     )),
                     Err(e) => fail(&mut lines, rejection(&e)),
                 }
                 match registry::match_snp_vmpl(report, reference) {
-                    Ok(vmpl) => lines.push(format!("PASS snp-vmpl {vmpl} equals the signed vmpl")),
+                    Ok(vmpl) => {
+                        lines.push(format!("PASS snp-vmpl {vmpl} equals the {source} vmpl"))
+                    }
                     Err(e) => fail(&mut lines, rejection(&e)),
                 }
                 match registry::match_snp_tcb_minimum(report, reference) {
@@ -403,7 +415,8 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                         let reported = report.reported_tcb;
                         lines.push(format!(
                             "PASS snp-tcb-minimum reported_tcb bootloader={} tee={} snp={} microcode={} \
-                             >= signed minimum bootloader={} tee={} snp={} microcode={}",
+                             >= {source} minimum bootloader={} tee={} snp={} microcode={}; \
+                             committed_tcb, launch_tcb and current_tcb also meet it",
                             reported.bootloader.unwrap_or(0),
                             reported.tee,
                             reported.snp,

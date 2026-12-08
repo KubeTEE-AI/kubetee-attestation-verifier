@@ -117,7 +117,7 @@ fn a_signed_reference_admits_the_report_policy_vmpl_and_tcb() {
             )
             && report.contains("PASS snp-vmpl 0 equals the signed vmpl")
             && report.contains(
-                "PASS snp-tcb-minimum reported_tcb bootloader=12 tee=0 snp=28 microcode=88 >= signed minimum bootloader=12 tee=0 snp=28 microcode=88"
+                "PASS snp-tcb-minimum reported_tcb bootloader=12 tee=0 snp=28 microcode=88 >= signed minimum bootloader=12 tee=0 snp=28 microcode=88; committed_tcb, launch_tcb and current_tcb also meet it"
             )
             && report.contains(
                 "PASS reference-anti-rollback version 8 status active not_before 2026-11-27T02:35:08Z floor Some(8)"
@@ -171,7 +171,7 @@ fn a_tcb_below_the_signed_minimum_fails() {
     assert!(
         !verdict.pass
             && report.contains(
-                "FAIL snp-tcb-minimum: report reported_tcb snp 28 is below the signed minimum 30"
+                "FAIL snp-tcb-minimum: report reported_tcb snp 28 is below the minimum 30"
             ),
         "a TCB below the signed minimum must fail:\n{report}"
     );
@@ -566,4 +566,195 @@ fn verify_rejects_a_reported_tcb_the_vcek_does_not_certify() {
             ),
         "the VCEK must certify the reported TCB:\n{report}"
     );
+}
+
+// ----- review 6 -------------------------------------------------------------
+
+/// A reference no pinned key authenticated is never called "signed".
+#[test]
+fn an_unauthenticated_reference_is_never_called_signed() {
+    // Another key than the one that signed it: the signature does not verify.
+    let other = URL_SAFE_NO_PAD.encode(
+        SigningKey::from_bytes(&[0x52; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    for (name, key) in [
+        ("no signing key", None),
+        ("failed signature", Some(other.as_str())),
+    ] {
+        let (reference, _) = sign(reference());
+        let verdict = verify(&genuine_envelope(), &reference, key, None);
+        let report = verdict.report();
+        assert!(
+            !report.contains("signed guest_policy")
+                && !report.contains("signed vmpl")
+                && !report.contains("signed minimum")
+                && report.contains("equals the unauthenticated reference guest_policy")
+                && report.contains("PASS snp-vmpl 0 equals the unauthenticated reference vmpl")
+                && report.contains(">= unauthenticated reference minimum"),
+            "{name}: an unauthenticated reference must not be called signed:\n{report}"
+        );
+    }
+}
+
+/// The minimum is per component: an earlier component above its minimum does
+/// not make up for a later one below it (a lexicographic compare would pass).
+#[test]
+fn a_higher_earlier_component_does_not_excuse_a_lower_later_one() {
+    let mut reference = reference();
+    reference["snp"]["tcb"]["bootloader"] = json!(11);
+    reference["snp"]["tcb"]["snp"] = json!(29);
+    let report = report();
+    let error = kv::registry::match_snp_tcb_minimum(&report, &reference).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("report reported_tcb snp 28 is below the minimum 29"),
+        "bootloader 12 > 11 must not excuse snp 28 < 29: {error}"
+    );
+    let mut reference = self::reference();
+    reference["snp"]["tcb"]["tee"] = json!(1);
+    reference["snp"]["tcb"]["bootloader"] = json!(0);
+    assert!(kv::registry::match_snp_tcb_minimum(&report, &reference).is_err());
+}
+
+/// `committed_tcb`, `launch_tcb` and `current_tcb` are AMD-signed too: a
+/// guest launched under older firmware and hot-updated must fail.
+#[test]
+fn every_signed_tcb_version_is_held_to_the_minimum() {
+    let reference = reference();
+    for name in ["committed_tcb", "launch_tcb", "current_tcb"] {
+        let mut older = report();
+        let tcb = match name {
+            "committed_tcb" => &mut older.committed_tcb,
+            "launch_tcb" => &mut older.launch_tcb,
+            _ => &mut older.current_tcb,
+        };
+        tcb.snp = 27;
+        let error = kv::registry::match_snp_tcb_minimum(&older, &reference).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("report {name} snp 27 is below the minimum 28")),
+            "{name} below the minimum must fail: {error}"
+        );
+        let mut fmc = report();
+        match name {
+            "committed_tcb" => fmc.committed_tcb.fmc = Some(1),
+            "launch_tcb" => fmc.launch_tcb.fmc = Some(1),
+            _ => fmc.current_tcb.fmc = Some(1),
+        }
+        assert!(
+            kv::registry::match_snp_tcb_minimum(&fmc, &reference).is_err(),
+            "an fmc SPL in {name} must fail closed"
+        );
+    }
+    // End to end: the failing line names the TCB version.
+    let (reference, key) = sign(self::reference());
+    let mut envelope = genuine_envelope();
+    envelope.snp.launch_tcb.microcode = Some(87);
+    let verdict = verify(&envelope, &reference, Some(&key), None);
+    assert!(
+        !verdict.pass
+            && verdict.report().contains(
+                "FAIL snp-tcb-minimum: report launch_tcb microcode 87 is below the minimum 88"
+            ),
+        "a launch_tcb below the minimum must fail:\n{}",
+        verdict.report()
+    );
+}
+
+/// The reference header's schema is checked before its version is trusted.
+#[test]
+fn a_reference_of_another_schema_fails() {
+    let mut other = reference();
+    other["schema"] = json!("kubetee.tee-measurements/1");
+    let (other, key) = sign(other);
+    let verdict = verify(&genuine_envelope(), &other, Some(&key), None);
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains(
+                "FAIL reference-anti-rollback: reference schema is not kubetee.tee-measurements/2"
+            )
+            && !report.contains("PASS reference-anti-rollback"),
+        "a reference of another schema must fail:\n{report}"
+    );
+}
+
+/// A Turin VCEK (8-byte hwID) carrying the AMD extensions, built with rcgen.
+/// Only the extensions matter here: the binding reads them and does not
+/// verify the certificate's signature (the chain check does).
+fn turin_vcek(report: &kv::SnpReport, fmc: Option<u8>) -> String {
+    let spl = |value: u8| -> Vec<u8> {
+        if value < 0x80 {
+            vec![0x02, 0x01, value]
+        } else {
+            vec![0x02, 0x02, 0x00, value]
+        }
+    };
+    let tcb = report.reported_tcb;
+    let mut extensions = vec![
+        (
+            vec![1, 3, 6, 1, 4, 1, 3704, 1, 3, 1],
+            spl(tcb.bootloader.unwrap()),
+        ),
+        (vec![1, 3, 6, 1, 4, 1, 3704, 1, 3, 2], spl(tcb.tee)),
+        (vec![1, 3, 6, 1, 4, 1, 3704, 1, 3, 3], spl(tcb.snp)),
+        (
+            vec![1, 3, 6, 1, 4, 1, 3704, 1, 3, 8],
+            spl(tcb.microcode.unwrap()),
+        ),
+        (
+            vec![1, 3, 6, 1, 4, 1, 3704, 1, 4],
+            report.chip_id[..8].to_vec(),
+        ),
+    ];
+    if let Some(fmc) = fmc {
+        extensions.push((vec![1, 3, 6, 1, 4, 1, 3704, 1, 3, 9], spl(fmc)));
+    }
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+    params.custom_extensions = extensions
+        .iter()
+        .map(|(oid, content)| rcgen::CustomExtension::from_oid_content(oid, content.clone()))
+        .collect();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+    params.self_signed(&key).expect("certificate").pem()
+}
+
+#[test]
+fn the_turin_path_binds_the_fmc_spl_and_the_8_byte_hwid() {
+    let mut turin = report();
+    turin.cpuid_fam_id = Some(0x1A);
+    turin.reported_tcb.fmc = Some(3);
+    kv::snp::verify_vcek_binds_report(&turin_vcek(&turin, Some(3)), &turin)
+        .expect("a Turin VCEK certifying the report's fmc binds it");
+    let error =
+        kv::snp::verify_vcek_binds_report(&turin_vcek(&turin, Some(2)), &turin).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("VCEK fmcSPL 2 != report reported_tcb 3"),
+        "an fmc the VCEK does not certify must fail: {error}"
+    );
+    assert!(
+        kv::snp::verify_vcek_binds_report(&turin_vcek(&turin, None), &turin).is_err(),
+        "a report fmc with no VCEK fmcSPL must fail"
+    );
+    let mut no_fmc = turin.clone();
+    no_fmc.reported_tcb.fmc = None;
+    assert!(
+        kv::snp::verify_vcek_binds_report(&turin_vcek(&turin, Some(3)), &no_fmc).is_err(),
+        "a VCEK fmcSPL with no report fmc must fail"
+    );
+    // The 8-byte hwID is accepted only on Turin.
+    let mut genoa = turin.clone();
+    genoa.cpuid_fam_id = Some(0x19);
+    assert!(
+        kv::snp::verify_vcek_binds_report(&turin_vcek(&turin, Some(3)), &genoa).is_err(),
+        "an 8-byte hwID must not bind a non-Turin report"
+    );
+    // And a Turin report with an fmc is still refused by the TCB minimum.
+    assert!(kv::registry::match_snp_tcb_minimum(&turin, &reference()).is_err());
 }
