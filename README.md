@@ -142,10 +142,13 @@ line and pass it back next time, so an older, validly signed reference served
 again fails. It needs the reference signature check (it fails closed with
 `--no-reference-signature`).
 
-The guest-policy, VMPL and TCB lines say `signed` only when the reference's
+The guest-policy, VMPL and TCB lines, and the release-entry form of
+`PASS reference-measurement`, say `signed` only when the reference's
 signature verified against the pinned key. With a reference whose signature
 failed, or `--no-reference-signature`, they name it `unauthenticated
-reference` instead.
+reference` instead (`PASS reference-measurement unauthenticated reference
+release entry <image_ref> ...`); such a run still fails on the reference
+signature or floor checks.
 
 The reference checks are strict on purpose:
 

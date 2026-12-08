@@ -165,15 +165,28 @@ fn rejection(e: &registry::RegistryError) -> String {
     }
 }
 
-/// The PASS line for an admitted report; a release member names its image.
-fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch) -> String {
+/// How a PASS line names the reference: "signed" only when a pinned key
+/// authenticated it (its signature failed, or --no-reference-signature, is
+/// an "unauthenticated reference").
+fn reference_source(authenticated: bool) -> &'static str {
+    if authenticated {
+        "signed"
+    } else {
+        "unauthenticated reference"
+    }
+}
+
+/// The PASS line for an admitted report; a release member names its image
+/// and whether a pinned key authenticated the document that lists it.
+fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch, authenticated: bool) -> String {
     match admitted {
         registry::SnpReleaseMatch::Current => {
             "PASS reference-measurement launch_measurement+host_data+report_version".to_string()
         }
         registry::SnpReleaseMatch::Release { image_ref } => format!(
-            "PASS reference-measurement signed release entry {image_ref} \
-             launch_measurement+host_data+report_version"
+            "PASS reference-measurement {} release entry {image_ref} \
+             launch_measurement+host_data+report_version",
+            reference_source(authenticated)
         ),
     }
 }
@@ -304,7 +317,10 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         if snp_verified {
             match registry::match_snp_release(&input.envelope.snp, reference) {
                 Ok(admitted) => {
-                    lines.push(reference_measurement_pass(&admitted));
+                    lines.push(reference_measurement_pass(
+                        &admitted,
+                        reference_authenticated,
+                    ));
                     if identity_present && !reference_authenticated {
                         match &signature_check {
                             // The FAIL reference-signature line above already
@@ -376,7 +392,10 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             }
         } else {
             match registry::match_snp_release(&input.envelope.snp, reference) {
-                Ok(admitted) => lines.push(reference_measurement_pass(&admitted)),
+                Ok(admitted) => lines.push(reference_measurement_pass(
+                    &admitted,
+                    reference_authenticated,
+                )),
                 Err(e) => fail(&mut lines, format!("reference-measurement: {e}")),
             }
             lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
@@ -389,11 +408,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     let report = &input.envelope.snp;
     // A reference no pinned key authenticated (its signature failed, or
     // --no-reference-signature) is named as such, never as "signed".
-    let source = if reference_authenticated {
-        "signed"
-    } else {
-        "unauthenticated reference"
-    };
+    let source = reference_source(reference_authenticated);
     match registry::check_snp_guest_invariants(report) {
         Err(e) => fail(&mut lines, rejection(&e)),
         Ok(()) => match input.snp_reference {
