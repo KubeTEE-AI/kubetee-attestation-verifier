@@ -26,7 +26,7 @@ cargo build --release
 
 ## Hard rules
 
-- **Fail closed.** A mismatch, a malformed field or an absent expected value is a FAIL, never a pass, a SKIP or a warning. Every new check gets a negative test that goes red without the fix.
+- **Fail closed.** A mismatch, a malformed field or an absent expected value is a FAIL, never a pass or a warning. SKIP is only for a check whose input is optional and absent (for example `trustee-ear` with no EAR), and it says so. Every new check gets a negative test that goes red without the fix.
 - **AMD is SEV-SNP only.** Never accept legacy SEV or SEV-ES evidence, and never reuse Intel DCAP report-data rules for SNP. Do not claim VLEK support until it is implemented and tested.
 - An HTTP 200, a dependency declaration or an unsigned summary is not verification. Report signature, nonce binding, TLS key possession and the measured policy are checked together.
 - **Trust roots stay pinned.** The built-in reference signing key (`DEFAULT_SIGNING_KEY_B64URL`) and the AMD roots in `sev` change only in a reviewed PR that says why. No default-allow, no fallback to an unsigned reference.
