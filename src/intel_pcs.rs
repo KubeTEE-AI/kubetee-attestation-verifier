@@ -71,6 +71,27 @@ fn read_capped(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
     Ok(body)
 }
 
+/// The response body, refused when the declared length or the bytes actually
+/// served exceed [`MAX_PCS_BODY`].
+fn capped_body(
+    url: &str,
+    declared: Option<u64>,
+    reader: impl std::io::Read,
+) -> Result<Vec<u8>, IntelPcsError> {
+    let too_large = || IntelPcsError::Response {
+        url: url.to_string(),
+        why: format!("response body exceeds {MAX_PCS_BODY} bytes"),
+    };
+    if declared.is_some_and(|length| length > MAX_PCS_BODY) {
+        return Err(too_large());
+    }
+    let body = read_capped(reader).map_err(|error| IntelPcsError::Http(error.to_string()))?;
+    if body.len() as u64 > MAX_PCS_BODY {
+        return Err(too_large());
+    }
+    Ok(body)
+}
+
 fn get(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -91,18 +112,8 @@ fn get(
         .find_map(|name| response.headers().get(*name))
         .and_then(|value| value.to_str().ok())
         .and_then(percent_decode);
-    let too_large = || IntelPcsError::Response {
-        url: url.to_string(),
-        why: format!("response body exceeds {MAX_PCS_BODY} bytes"),
-    };
-    if response.content_length().is_some_and(|n| n > MAX_PCS_BODY) {
-        return Err(too_large());
-    }
-    let body = read_capped(response).map_err(|error| IntelPcsError::Http(error.to_string()))?;
-    if body.len() as u64 > MAX_PCS_BODY {
-        return Err(too_large());
-    }
-    Ok((body, chain))
+    let declared = response.content_length();
+    Ok((capped_body(url, declared, response)?, chain))
 }
 
 /// Fetch the root CRL, the PCK CRL for the quote's PCK CA, the TDX TCB info
@@ -200,6 +211,25 @@ mod tests {
         let body = read_capped(std::io::repeat(0x41)).expect("reads");
         assert_eq!(body.len() as u64, MAX_PCS_BODY + 1);
         assert_eq!(read_capped(&b"abc"[..]).expect("reads"), b"abc");
+    }
+
+    #[test]
+    fn a_declared_or_served_length_over_the_cap_is_refused() {
+        let at_cap = vec![0x41u8; MAX_PCS_BODY as usize];
+        assert_eq!(
+            capped_body("u", Some(MAX_PCS_BODY), &at_cap[..]).expect("at the cap"),
+            at_cap
+        );
+        assert_eq!(capped_body("u", None, &b"abc"[..]).expect("small"), b"abc");
+        // Declared too long: refused before a byte is read.
+        let error = capped_body("u", Some(MAX_PCS_BODY + 1), &b"abc"[..]).expect_err("declared");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+        // No or a false Content-Length, and more bytes than the cap.
+        for declared in [None, Some(3)] {
+            let error =
+                capped_body("u", declared, std::io::repeat(0x41)).expect_err("served too long");
+            assert!(error.to_string().contains("exceeds"), "{error}");
+        }
     }
 
     #[test]

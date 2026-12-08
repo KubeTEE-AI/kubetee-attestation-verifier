@@ -512,6 +512,9 @@ fn a_wrong_nonce_fails_the_report_data_binding() {
         let error = bind(&A1.node(), &A1, nonce).expect_err("wrong nonce");
         assert!(matches!(error, TdxDcapError::ReportData(_)), "{error}");
     }
+    // The right nonce passes in either case of hex.
+    bind(&A1.node(), &A1, A1.nonce).expect("lowercase nonce");
+    bind(&A1.node(), &A1, &A1.nonce.to_ascii_uppercase()).expect("uppercase nonce");
     // A published capture replayed for another request.
     let error = bind(&A1.node(), &A1, B1.nonce)
         .expect_err("replay")

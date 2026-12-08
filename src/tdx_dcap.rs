@@ -273,6 +273,12 @@ pub fn collateral_request(raw_quote: &[u8]) -> Result<CollateralRequest, TdxDcap
     })
 }
 
+/// Whether `now` is inside the window in which every piece of collateral is
+/// valid: from the latest issue date to the earliest expiry, both inclusive.
+fn within_window(now: u64, latest_issue: u64, earliest_expiry: u64) -> bool {
+    latest_issue <= now && now <= earliest_expiry
+}
+
 /// Verify a raw TDX quote against Intel collateral at `now_unix`.
 ///
 /// Checked, each fail-closed: the pinned Intel SGX Root CA; the root CRL and
@@ -329,7 +335,11 @@ pub fn verify_tdx_quote(
             "TD attributes differ between the raw quote and the verified report".to_string(),
         ));
     }
-    if now_unix < claims.latest_issue_date || now_unix > claims.earliest_expiration_date {
+    if !within_window(
+        now_unix,
+        claims.latest_issue_date,
+        claims.earliest_expiration_date,
+    ) {
         return Err(TdxDcapError::Collateral(format!(
             "verification time {now_unix} is outside the collateral validity window {}..{}",
             claims.latest_issue_date, claims.earliest_expiration_date
@@ -580,7 +590,11 @@ pub fn verify_tdx_evidence_binding(
                 .to_string(),
         ));
     }
-    if claims.get("nonce").and_then(serde_json::Value::as_str) != Some(nonce_hex) {
+    // The statement spells the nonce in lowercase hex; accept the caller's
+    // nonce in either case.
+    if claims.get("nonce").and_then(serde_json::Value::as_str)
+        != Some(nonce_hex.to_ascii_lowercase().as_str())
+    {
         return Err(TdxDcapError::ReportData(
             "the statement's nonce is not the expected nonce".to_string(),
         ));
@@ -639,4 +653,20 @@ pub fn verify_tdx_evidence_binding(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within_window;
+
+    #[test]
+    fn the_window_is_inclusive_at_both_ends_and_closed_outside() {
+        assert!(within_window(100, 100, 200));
+        assert!(within_window(150, 100, 200));
+        assert!(within_window(200, 100, 200));
+        assert!(!within_window(99, 100, 200));
+        assert!(!within_window(201, 100, 200));
+        // An issue date after the expiry leaves no valid time.
+        assert!(!within_window(150, 200, 100));
+    }
 }
