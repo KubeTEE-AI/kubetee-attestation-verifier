@@ -261,6 +261,7 @@ fn verify_with(crl: kv::AmdCrlInput<'_>, now: &str) -> String {
         snp_reference: Some(&reference),
         registry: None,
         tdx_collateral: None,
+        tdx_dcap: None,
         registry_history: None,
         min_revision: None,
         min_reference_version: None,

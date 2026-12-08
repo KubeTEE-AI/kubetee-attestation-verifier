@@ -483,6 +483,7 @@ fn verify_vlek_envelope(accepted: AcceptedSigningKeys, crl: kv::AmdCrlInput<'_>)
         snp_reference: None,
         registry: None,
         tdx_collateral: None,
+        tdx_dcap: None,
         registry_history: None,
         min_revision: None,
         min_reference_version: None,

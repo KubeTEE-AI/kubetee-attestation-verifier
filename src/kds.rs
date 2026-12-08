@@ -2,7 +2,7 @@
 //! for a chip_id + reported TCB, and the product CRL. Pure `reqwest` blocking
 //! + rustls (no OpenSSL).
 //!
-//! **TLS:** this is the verifier's only network client, and it talks only to
+//! **TLS:** this is the verifier's only client for AMD, and it talks only to
 //! `kdsintf.amd.com`. AMD documents the KDS interface as "using TLS 1.2"
 //! (AMD 57230 rev 1.05, Chapter 4), and on 2026-12-08 a TLS 1.3-only client
 //! was refused by `kdsintf.amd.com` with a `protocol_version` alert while a
