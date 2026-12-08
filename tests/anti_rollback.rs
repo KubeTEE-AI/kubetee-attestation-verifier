@@ -7,6 +7,8 @@
 //! chain + monotonic floor through `verify()`, fail-closed, for any supplied
 //! registry (even a pure-SNP envelope with no TDX backend).
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer as _, SigningKey};
 use kubetee_attestation_verifier as kv;
 
 pub const EVIDENCE_V4: &str = include_str!("fixtures/live_evidence_v4.json");
@@ -42,13 +44,57 @@ fn chained(version: u64, prev: Option<&serde_json::Value>) -> serde_json::Value 
         chain["previous_version"] = serde_json::json!(v);
     }
     doc["chain"] = chain;
+    sign(doc)
+}
+
+/// Synthetic registry signing key (tests only; never a production key).
+fn signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x37; 32])
+}
+
+fn public_key() -> String {
+    URL_SAFE_NO_PAD.encode(signing_key().verifying_key().to_bytes())
+}
+
+/// Sign `jcs(doc minus signature)` like the publisher does.
+fn sign(mut doc: serde_json::Value) -> serde_json::Value {
+    doc.as_object_mut().unwrap().remove("signature");
+    let signature = signing_key().sign(kv::envelope::jcs(&doc).as_bytes());
+    doc["signature"] = serde_json::json!({
+        "alg": "ed25519",
+        "key_id": "synthetic-anti-rollback-test-key",
+        "canonicalization": "RFC8785-without-signature-member",
+        "sig": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+    });
     doc
+}
+
+/// Recompute a document's unkeyed chain hashes after an edit, leaving its
+/// (now stale) signature in place: what anyone can do without the key.
+fn rechain_keeping_stale_signature(doc: &mut serde_json::Value) {
+    let previous = doc["chain"]["previous_transition_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let content = kv::content_hash(doc);
+    doc["chain"]["content_hash"] = serde_json::json!(content);
+    doc["chain"]["transition_hash"] = serde_json::json!(kv::transition_hash(&content, &previous));
 }
 
 fn verify_with_registry(
     registry: &serde_json::Value,
     history: Option<&[&serde_json::Value]>,
     min_revision: Option<u64>,
+) -> kv::Verdict {
+    let key = public_key();
+    verify_with_registry_and_key(registry, history, min_revision, Some(&key))
+}
+
+fn verify_with_registry_and_key(
+    registry: &serde_json::Value,
+    history: Option<&[&serde_json::Value]>,
+    min_revision: Option<u64>,
+    signing_key_b64url: Option<&str>,
 ) -> kv::Verdict {
     let env = envelope();
     let mut raw: serde_json::Value = serde_json::from_str(EVIDENCE_V4).unwrap();
@@ -66,10 +112,11 @@ fn verify_with_registry(
         tdx_collateral: None,
         registry_history: history,
         min_revision,
+        min_reference_version: None,
         tls_leaf_der: None,
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
-        signing_key_b64url: None,
+        signing_key_b64url,
         now_iso: None,
     })
 }
@@ -165,5 +212,100 @@ fn a_linked_history_verifies_and_splices_reject() {
     assert!(
         !verdict.pass && report.contains("history spliced"),
         "a spliced history must be rejected:\n{report}"
+    );
+}
+
+/// Review 5 N2, reproduced: a signed registry edited to `version` 2^64-1 with
+/// empty `records`, its unkeyed chain hashes recomputed and its signature left
+/// stale. On a pure-SNP envelope it used to PASS the anti-rollback gate, and a
+/// caller that persisted the reported revision locked itself out for good.
+#[test]
+fn a_rechained_registry_with_a_stale_signature_fails_on_the_snp_path() {
+    let mut forged = chained(3, None);
+    forged["version"] = serde_json::json!(u64::MAX);
+    forged["records"] = serde_json::json!([]);
+    rechain_keeping_stale_signature(&mut forged);
+    assert!(
+        kv::verify_chain_links(&forged).is_ok(),
+        "the forgery must be chain-consistent, so only the signature can catch it"
+    );
+    let verdict = verify_with_registry(&forged, None, Some(3));
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains("FAIL registry-signature: registry signature invalid: Ed25519 signature does NOT verify")
+            && !report.contains("PASS registry-anti-rollback")
+            && !report.contains(&u64::MAX.to_string())
+            && report.contains("SKIP registry-anti-rollback registry-unauthenticated"),
+        "a registry no pinned key signed must never report a verified revision:\n{report}"
+    );
+}
+
+/// The genuinely signed (pre-chain) registry fixture authenticates under the
+/// built-in production key, and fails it once its version is edited.
+#[test]
+fn the_live_registry_rechained_after_an_edit_fails_its_production_signature() {
+    let live: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/registry_live.json")).unwrap();
+    let genuine = verify_with_registry_and_key(
+        &live,
+        None,
+        None,
+        Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
+    );
+    assert!(
+        genuine.report().contains("PASS registry-signature ed25519"),
+        "the genuine live registry must authenticate:\n{}",
+        genuine.report()
+    );
+    let mut forged = live.clone();
+    forged["version"] = serde_json::json!(u64::MAX);
+    let verdict = verify_with_registry_and_key(
+        &forged,
+        None,
+        None,
+        Some(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
+    );
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains("FAIL registry-signature")
+            && !report.contains("PASS registry-anti-rollback"),
+        "an edited live registry must fail its production signature:\n{report}"
+    );
+}
+
+/// With no signing key a supplied registry cannot be authenticated, so it
+/// fails closed rather than reporting an unauthenticated revision.
+#[test]
+fn a_registry_without_a_signing_key_fails_closed() {
+    let v1 = chained(1, None);
+    let verdict = verify_with_registry_and_key(&v1, None, None, None);
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains(
+                "FAIL registry-signature: a supplied registry needs a pinned signing key"
+            )
+            && !report.contains("PASS registry-anti-rollback"),
+        "an unauthenticated registry must fail closed:\n{report}"
+    );
+}
+
+/// Every served history revision is authenticated, not only the selected one.
+#[test]
+fn an_unsigned_revision_in_the_served_history_fails() {
+    let v1 = chained(1, None);
+    let mut v2 = chained(2, Some(&v1));
+    let v3 = chained(3, Some(&v2));
+    v2.as_object_mut().unwrap().remove("signature");
+    let run: Vec<&serde_json::Value> = vec![&v1, &v2, &v3];
+    let verdict = verify_with_registry(&v3, Some(&run), None);
+    let report = verdict.report();
+    assert!(
+        !verdict.pass
+            && report.contains("FAIL registry-signature: registry signature invalid: registry has no signature member")
+            && !report.contains("PASS registry-anti-rollback"),
+        "an unsigned history member must fail the registry signature:\n{report}"
     );
 }

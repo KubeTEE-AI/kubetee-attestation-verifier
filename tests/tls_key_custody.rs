@@ -32,6 +32,7 @@ fn report(env: &kv::Envelope, leaf: Option<&[u8]>, require_guest_tls_key: bool) 
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: leaf,
         tls_domain: DOMAIN,
         signing_key_b64url: None,

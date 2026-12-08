@@ -73,6 +73,7 @@ fn v4_verify_passes_self_contained() {
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: None,
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,

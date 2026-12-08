@@ -140,6 +140,7 @@ fn v2_step5_dispatch_requires_key_possession() {
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,

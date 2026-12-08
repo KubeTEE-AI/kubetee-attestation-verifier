@@ -881,6 +881,360 @@ fn match_current_tuple(
     match_report_version(report, snp)
 }
 
+// ---------------------------------------------------------------------------
+// SNP guest policy, VMPL and TCB minimum (signed `snp.policy`, `snp.vmpl`,
+// `snp.tcb`). The AMD report signature covers the report's `policy`, `vmpl`
+// and `reported_tcb`; these checks compare them with the signed reference.
+// ---------------------------------------------------------------------------
+
+/// SNP guest policy bits (SEV-SNP Firmware ABI, GUEST_POLICY).
+pub const POLICY_SMT: u64 = 1 << 16;
+pub const POLICY_MIGRATE_MA: u64 = 1 << 18;
+pub const POLICY_DEBUG: u64 = 1 << 19;
+
+fn platform_error(check: &str, message: impl Into<String>) -> RegistryError {
+    RegistryError::Rejected(format!("{check}: {}", message.into()))
+}
+
+/// The report-only guest invariants, enforced with or without a reference:
+/// the debug bit and the migration-agent bit must be clear, and the report
+/// must come from VMPL 0. A debug guest lets the host read and change guest
+/// memory, so it is never a confidential guest whatever else matches.
+pub fn check_snp_guest_invariants(report: &SnpReport) -> Result<(), RegistryError> {
+    if report.policy & POLICY_DEBUG != 0 {
+        return Err(platform_error(
+            "snp-guest-policy",
+            format!(
+                "report policy 0x{:016x} allows debugging (bit 19 set)",
+                report.policy
+            ),
+        ));
+    }
+    if report.policy & POLICY_MIGRATE_MA != 0 {
+        return Err(platform_error(
+            "snp-guest-policy",
+            format!(
+                "report policy 0x{:016x} allows a migration agent (bit 18 set)",
+                report.policy
+            ),
+        ));
+    }
+    if report.vmpl != 0 {
+        return Err(platform_error(
+            "snp-vmpl",
+            format!("report vmpl {} is not 0", report.vmpl),
+        ));
+    }
+    Ok(())
+}
+
+fn policy_bool(
+    policy: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<bool, RegistryError> {
+    policy
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| {
+            platform_error(
+                "snp-guest-policy",
+                format!("reference snp.policy.{key} is not a boolean"),
+            )
+        })
+}
+
+fn policy_byte(
+    policy: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u64, RegistryError> {
+    policy
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value <= 0xff)
+        .ok_or_else(|| {
+            platform_error(
+                "snp-guest-policy",
+                format!("reference snp.policy.{key} is not an integer 0..=255"),
+            )
+        })
+}
+
+/// Compare the report's guest policy with the signed `snp.policy`.
+///
+/// The reference must describe one exact policy: `guest_policy` as `0x` and
+/// 16 lowercase hex digits, with `debug_allowed` and `migrate_ma_allowed`
+/// false and every descriptive field equal to the bit it names. The report's
+/// policy must equal `guest_policy`. Returns that policy.
+pub fn match_snp_guest_policy(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<u64, RegistryError> {
+    let policy = reference
+        .pointer("/snp/policy")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            platform_error(
+                "snp-guest-policy",
+                "reference has no snp.policy object (fail-closed)",
+            )
+        })?;
+    const FIELDS: [&str; 6] = [
+        "debug_allowed",
+        "migrate_ma_allowed",
+        "smt_allowed",
+        "guest_abi_major",
+        "guest_abi_minor",
+        "guest_policy",
+    ];
+    if policy.len() != FIELDS.len() || !FIELDS.iter().all(|key| policy.contains_key(*key)) {
+        return Err(platform_error(
+            "snp-guest-policy",
+            "reference snp.policy must have exactly debug_allowed, migrate_ma_allowed, \
+             smt_allowed, guest_abi_major, guest_abi_minor and guest_policy",
+        ));
+    }
+    let text = policy
+        .get("guest_policy")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            platform_error(
+                "snp-guest-policy",
+                "reference snp.policy.guest_policy is not a string",
+            )
+        })?;
+    let digits = text
+        .strip_prefix("0x")
+        .filter(|digits| is_lowercase_hex(digits, 16))
+        .ok_or_else(|| {
+            platform_error(
+                "snp-guest-policy",
+                "reference snp.policy.guest_policy is not 0x and 16 lowercase hex digits",
+            )
+        })?;
+    let expected = u64::from_str_radix(digits, 16).map_err(|_| {
+        platform_error(
+            "snp-guest-policy",
+            "reference snp.policy.guest_policy is not hex",
+        )
+    })?;
+    let debug = policy_bool(policy, "debug_allowed")?;
+    let migrate = policy_bool(policy, "migrate_ma_allowed")?;
+    let smt = policy_bool(policy, "smt_allowed")?;
+    let major = policy_byte(policy, "guest_abi_major")?;
+    let minor = policy_byte(policy, "guest_abi_minor")?;
+    if debug || migrate {
+        return Err(platform_error(
+            "snp-guest-policy",
+            "reference snp.policy allows debugging or a migration agent (fail-closed)",
+        ));
+    }
+    let consistent = (expected & POLICY_DEBUG != 0) == debug
+        && (expected & POLICY_MIGRATE_MA != 0) == migrate
+        && (expected & POLICY_SMT != 0) == smt
+        && (expected >> 8) & 0xff == major
+        && expected & 0xff == minor;
+    if !consistent {
+        return Err(platform_error(
+            "snp-guest-policy",
+            format!("reference snp.policy fields disagree with guest_policy 0x{expected:016x}"),
+        ));
+    }
+    if report.policy != expected {
+        return Err(platform_error(
+            "snp-guest-policy",
+            format!(
+                "report policy 0x{:016x} != signed guest_policy 0x{expected:016x}",
+                report.policy
+            ),
+        ));
+    }
+    Ok(expected)
+}
+
+/// Compare the report's VMPL with the signed `snp.vmpl`, which must be 0.
+pub fn match_snp_vmpl(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<u32, RegistryError> {
+    let expected = reference
+        .pointer("/snp/vmpl")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            platform_error(
+                "snp-vmpl",
+                "reference has no integer snp.vmpl (fail-closed)",
+            )
+        })?;
+    if expected != 0 {
+        return Err(platform_error(
+            "snp-vmpl",
+            format!("reference snp.vmpl {expected} is not 0 (fail-closed)"),
+        ));
+    }
+    if u64::from(report.vmpl) != expected {
+        return Err(platform_error(
+            "snp-vmpl",
+            format!("report vmpl {} != signed vmpl {expected}", report.vmpl),
+        ));
+    }
+    Ok(report.vmpl)
+}
+
+/// The signed TCB minimum (`snp.tcb`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnpTcbMinimum {
+    pub bootloader: u8,
+    pub tee: u8,
+    pub snp: u8,
+    pub microcode: u8,
+}
+
+/// Compare the report's `reported_tcb` with the signed minimum `snp.tcb`.
+///
+/// `reported_tcb` is the TCB the VCEK was derived for, and
+/// `snp::verify_vcek_binds_report` has bound it to the certificate, so a
+/// platform cannot raise it above what its firmware runs. The reference must
+/// carry exactly `source`, `bootloader`, `tee`, `snp` and `microcode`; each
+/// SPL of the report must be at least the minimum. A report that carries an
+/// `fmc` SPL (Turin) fails closed: the reference format has no minimum for it.
+pub fn match_snp_tcb_minimum(
+    report: &SnpReport,
+    reference: &serde_json::Value,
+) -> Result<SnpTcbMinimum, RegistryError> {
+    let tcb = reference
+        .pointer("/snp/tcb")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| {
+            platform_error(
+                "snp-tcb-minimum",
+                "reference has no snp.tcb object (fail-closed)",
+            )
+        })?;
+    const FIELDS: [&str; 5] = ["source", "bootloader", "tee", "snp", "microcode"];
+    if tcb.len() != FIELDS.len() || !FIELDS.iter().all(|key| tcb.contains_key(*key)) {
+        return Err(platform_error(
+            "snp-tcb-minimum",
+            "reference snp.tcb must have exactly source, bootloader, tee, snp and microcode",
+        ));
+    }
+    if !tcb.get("source").is_some_and(serde_json::Value::is_string) {
+        return Err(platform_error(
+            "snp-tcb-minimum",
+            "reference snp.tcb.source is not a string",
+        ));
+    }
+    let spl = |key: &str| -> Result<u8, RegistryError> {
+        tcb.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u8::try_from(value).ok())
+            .ok_or_else(|| {
+                platform_error(
+                    "snp-tcb-minimum",
+                    format!("reference snp.tcb.{key} is not an integer 0..=255"),
+                )
+            })
+    };
+    let minimum = SnpTcbMinimum {
+        bootloader: spl("bootloader")?,
+        tee: spl("tee")?,
+        snp: spl("snp")?,
+        microcode: spl("microcode")?,
+    };
+    let reported = report.reported_tcb;
+    if reported.fmc.is_some() {
+        return Err(platform_error(
+            "snp-tcb-minimum",
+            "report reported_tcb carries an fmc SPL but the reference publishes no fmc minimum (fail-closed)",
+        ));
+    }
+    let present = |value: Option<u8>, key: &str| -> Result<u8, RegistryError> {
+        value.ok_or_else(|| {
+            platform_error(
+                "snp-tcb-minimum",
+                format!("report reported_tcb has no {key}"),
+            )
+        })
+    };
+    let pairs = [
+        (
+            "bootloader",
+            present(reported.bootloader, "bootloader")?,
+            minimum.bootloader,
+        ),
+        ("tee", reported.tee, minimum.tee),
+        ("snp", reported.snp, minimum.snp),
+        (
+            "microcode",
+            present(reported.microcode, "microcode")?,
+            minimum.microcode,
+        ),
+    ];
+    for (key, got, floor) in pairs {
+        if got < floor {
+            return Err(platform_error(
+                "snp-tcb-minimum",
+                format!("report reported_tcb {key} {got} is below the signed minimum {floor}"),
+            ));
+        }
+    }
+    Ok(minimum)
+}
+
+/// The authenticated reference document's own version and validity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceFreshness {
+    pub version: u64,
+    pub not_before: String,
+}
+
+/// Check `tee-measurements.json`'s own header: `schema` is
+/// `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is an
+/// RFC 3339 instant at or before `now`, and `version` is a u64 at or above the
+/// caller's floor (the highest reference version it has accepted before).
+/// The floor is what rejects an older, validly signed document served again.
+pub fn verify_reference_freshness(
+    reference: &serde_json::Value,
+    min_version: Option<u64>,
+    now_iso: &str,
+) -> Result<ReferenceFreshness, RegistryError> {
+    let fail = |message: String| platform_error("reference-anti-rollback", message);
+    if reference.get("schema").and_then(serde_json::Value::as_str) != Some(REFERENCE_SCHEMA) {
+        return Err(fail(format!("reference schema is not {REFERENCE_SCHEMA}")));
+    }
+    match reference.get("status").and_then(serde_json::Value::as_str) {
+        Some("active") => {}
+        _ => return Err(fail("reference status is not active".to_string())),
+    }
+    let version = reference
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| fail("reference version is not a u64 integer".to_string()))?;
+    let not_before_text = reference
+        .get("not_before")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| fail("reference not_before is not a string".to_string()))?;
+    let not_before = parse_rfc3339(not_before_text)
+        .ok_or_else(|| fail("reference not_before is not an RFC 3339 timestamp".to_string()))?;
+    let now = parse_rfc3339(now_iso)
+        .ok_or_else(|| fail("verification time is not an RFC 3339 timestamp".to_string()))?;
+    if not_before > now {
+        return Err(fail(format!(
+            "reference not_before {not_before_text} is after the verification time {now_iso}"
+        )));
+    }
+    if let Some(floor) = min_version
+        && version < floor
+    {
+        return Err(fail(format!(
+            "reference version {version} is below the verifier's accepted floor {floor}"
+        )));
+    }
+    Ok(ReferenceFreshness {
+        version,
+        not_before: not_before_text.to_string(),
+    })
+}
+
 fn identity_error(message: impl Into<String>) -> RegistryError {
     RegistryError::Rejected(format!("snp-machine-identity: {}", message.into()))
 }

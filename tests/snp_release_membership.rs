@@ -85,6 +85,7 @@ fn derived(host_data: &str, staging_host_data: &str) -> Value {
 
 fn sign_reference(mut reference: Value) -> (Value, String) {
     let signing = SigningKey::from_bytes(&[0x42; 32]);
+    common::add_fixture_tcb_minimum(&mut reference);
     reference
         .as_object_mut()
         .expect("reference object")
@@ -140,6 +141,7 @@ fn verify(reference: Value) -> String {
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,

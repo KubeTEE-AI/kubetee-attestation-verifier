@@ -133,6 +133,7 @@ fn run_raw(
         tdx_collateral: None,
         registry_history: None,
         min_revision: None,
+        min_reference_version: None,
         tls_leaf_der: Some(&leaf),
         tls_domain: "llm.kubetee.ai",
         require_guest_tls_key: false,
@@ -167,7 +168,7 @@ fn absent_appraisal_remains_optional() {
     let verdict = run(None, None, None);
     let report = verdict.report();
     assert!(
-        common::only_fixed_context_binding_failure(&report)
+        common::only_v11_capture_age_failures(&report)
             && report.contains("SKIP trustee-ear optional appraisal absent"),
         "existing non-EAR verification must still pass:\n{report}"
     );
@@ -185,7 +186,7 @@ fn independently_produced_live_draft04_ear_verifies_with_a_pinned_policy() {
     let verdict = run(Some(&live_token()), Some(json(LIVE_JWKS)), Some(NOW));
     let report = verdict.report();
     assert!(
-        common::only_fixed_context_binding_failure(&report) && report.contains("PASS trustee-ear"),
+        common::only_v11_capture_age_failures(&report) && report.contains("PASS trustee-ear"),
         "the real v0.23.0 ES256 EAR must pass all existing gates too:\n{report}"
     );
 }
@@ -195,7 +196,7 @@ fn real_schema_draft04_and_legacy_layouts_verify() {
     for claims in [json(DRAFT04), json(LEGACY)] {
         let verdict = run_claims(&claims);
         assert!(
-            common::only_fixed_context_binding_failure(&verdict.report()),
+            common::only_v11_capture_age_failures(&verdict.report()),
             "real-schema EAR must pass:\n{}",
             verdict.report()
         );
@@ -211,7 +212,7 @@ fn equal_dotted_and_underscored_aliases_verify() {
     claims["ear.status"] = claims["ear_status"].clone();
     let verdict = run_claims(&claims);
     assert!(
-        common::only_fixed_context_binding_failure(&verdict.report()),
+        common::only_v11_capture_age_failures(&verdict.report()),
         "equal aliases are valid:\n{}",
         verdict.report()
     );
@@ -309,7 +310,7 @@ fn incomplete_or_malformed_policy_rejects() {
     let token = sign_claims(&json(DRAFT04));
     let empty_issuer = run(Some(&token), Some(jwks(TEST_SEED, None)), Some(NOW));
     assert!(
-        common::only_fixed_context_binding_failure(&empty_issuer.report()),
+        common::only_v11_capture_age_failures(&empty_issuer.report()),
         "control: valid policy passes except the capture's retired fixed context: {}",
         empty_issuer.report()
     );
@@ -598,7 +599,7 @@ fn distinct_boot_rcar_and_current_v2_report_data_is_valid() {
     );
     let verdict = run_claims(&claims);
     assert!(
-        common::only_fixed_context_binding_failure(&verdict.report()),
+        common::only_v11_capture_age_failures(&verdict.report()),
         "boot RCAR report_data must not be compared to current v2 data:\n{}",
         verdict.report()
     );
@@ -685,7 +686,7 @@ fn cli_complete_pinned_policy_verifies() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.code() == Some(1)
-            && common::only_fixed_context_binding_failure(&stdout)
+            && common::only_v11_capture_age_failures(&stdout)
             && stdout.contains("PASS trustee-ear"),
         "EAR policy must pass; only the old fixed context fails\nstdout: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&output.stderr)
