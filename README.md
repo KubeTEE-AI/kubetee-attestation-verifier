@@ -21,7 +21,7 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 11 | **Reference anti-rollback** | the signed reference's `schema` is `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is not after the verification time, and `version` is at least `--min-reference-version` | the signed `.well-known` docs (Ed25519) |
 | 12 | **Registry signature + anti-rollback** | every supplied registry revision verifies under the pinned key, on the SNP path too, before its chain and `--min-revision` floor are reported as verified | the signed `.well-known` docs (Ed25519) |
 | 14 | **TDX quote (Intel DCAP)** | the relayed backend's raw `quote`, with Intel collateral (`--tdx-collateral` or Intel PCS): PCK chain, both CRLs, QE report and attestation-key binding, quote signature, TCB info and QE identity signatures and validity, TCB status, TD attributes (DEBUG fails) | the Intel SGX Root CA built into the verifier (sha256 `44a0196b…74d3`) |
-| 15 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce`, the statement commits the keyset digest, the event log replays to RTMR0-3, and the relayed register and digest fields equal the quote's | the quote from (14) |
+| 15 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce`, the statement's `purpose` is `kubetee.attestation.v1` and it commits the keyset digest, the digests in the event log replay to RTMR0-3, and the relayed register and digest fields equal the quote's | the quote from (14) |
 | 16 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (14) matches an `active`, unrevoked entry of the selected registry record's `machine_identity` | the signed registry (Ed25519) + the quote from (14) |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 | 13 | **AMD revocation** | AMD's product CRL (from KDS, or `--amd-crl`) is signed by the pinned ARK, current (`thisUpdate ≤ now < nextUpdate`) and lists neither the ARK nor the intermediate (ASK or ASVK); a missing, stale or unauthenticated CRL is a FAIL | AMD root key (built into `sev`) |
@@ -547,15 +547,18 @@ collateral. Checked, each one a FAIL when it does not hold:
   against the TCB info, and the TCB level for the PCK certificate's FMSPC and
   the quote's TEE TCB SVN.
 * TCB status: `UpToDate` only, unless more are named. `Revoked` never.
-* TD attributes: DEBUG set fails.
+* TD attributes: DEBUG set fails (our check, before anything else). `dcap-qvl`
+  also refuses a TD with a profiling bit, a reserved bit, `MIGRATABLE` or
+  `SERVTD_EXT` set, or with `SEPT_VE_DISABLE` clear.
 * The PCK issuer is Intel's Platform CA or Processor CA, and the PIID is the
   16 bytes of the PCK extension. A Platform CA certificate must have one; a
   Processor CA certificate has none.
 * Evidence binding: `report_data[..32]` is the SHA-256 of
   `report_data_statement`, `report_data[32..]` is the nonce, the statement's
-  `keyset_digest` is the digest of the relayed keyset, the event log replays to
-  the quote's RTMR0-3, and every relayed register and the `digest` member
-  equal the quote's.
+  `purpose` is `kubetee.attestation.v1` and its `nonce` is the same nonce, the
+  statement's `keyset_digest` is the digest of the relayed keyset, the digests
+  in the event log replay to the quote's RTMR0-3, and every relayed register
+  and the `digest` member equal the quote's.
 * Quote format: version 4, ECDSA P-256, TEE type TDX, a TD 1.0 report, PCK
   chain in the quote (certification data type 5). Anything else fails.
 
@@ -568,9 +571,39 @@ Not checked, or checked less than you might assume:
   same quote. The collateral digest is over the bytes as presented.
 * **Advisories.** The Intel advisory IDs of the matched TCB level are printed
   (`advisories=`), not gated. Gate on the TCB status.
-* **TD attributes other than DEBUG**, `XFAM` and `MRSEAM` are not compared
-  with a policy of ours. The TDX module is judged through Intel's TCB info
-  (module signer, SEAM attributes, TCB status).
+* **`XFAM`, `MRSEAM` and the TD attribute bits not named above** are not
+  compared with a policy of ours. The TDX module is judged through Intel's TCB
+  info (module signer, SEAM attributes, TCB status).
+* **No minimum TCB evaluation number.** `dcap-qvl` is called with its own
+  policy turned off (`claims_only`), and this verifier does not set a floor on
+  `tcbEvaluationDataNumber`. Any TCB info and QE identity that Intel signed
+  and that are inside their validity window (about 30 days) are accepted,
+  whichever evaluation they belong to. With a file, or a network position
+  between you and Intel, someone can therefore choose the older of two
+  still-valid Intel evaluations. The TCB status reported is the status under
+  the evaluation that was presented.
+* **Known upcoming change (2026-12-08).** Intel serves two TCB evaluations for
+  this platform family (FMSPC `00a06d080000`): the default `update=standard`
+  is evaluation 20, `update=early` is evaluation 22. The verifier fetches the
+  default. Evaluation 22 rates the captured machines `OutOfDate`; evaluation
+  20 rates them `UpToDate`. The default stays `UpToDate` only (decision of
+  2026-12-08), and KubeTEE will update the TDX hosts before Intel makes 22 the
+  default. If a host is still unpatched when that happens, its
+  identity-bearing record fails with `TCB status OutOfDate is not accepted`;
+  a caller who accepts that risk knowingly can pass
+  `--tdx-accept-tcb-status OutOfDate` until the host is updated.
+* **PCE ID.** The `pceId` of the TCB info is not compared with the PCE ID of
+  the PCK certificate. Intel's own verification library compares them.
+* **TCB signing certificate.** The certificate that signed the TCB info and QE
+  identity is accepted because it chains to the pinned root and is not
+  revoked. Its subject name (`Intel SGX TCB Signing`) is not checked.
+* **Event log payloads.** Only the digests in the event log are replayed. An
+  event's payload is not hashed against its digest, and the verifier reads no
+  payload. Replay stops at the log's terminator record (register
+  `0xFFFFFFFF`, or register 0 with type 0) and ignores bytes after it. A
+  shortened or padded log passes only if its digests still replay to the
+  signed RTMRs. `PASS tdx-evidence-binding` therefore says nothing about what
+  the measured events were.
 * **PCK extension flags** (dynamic platform, cached keys, SMT enabled) are not
   compared with a policy.
 * **Which collateral to fetch** is read from the quote's PCK certificate before
@@ -580,13 +613,19 @@ Not checked, or checked less than you might assume:
 * **Freshness of a collateral file.** A file is accepted while Intel's validity
   window holds (about 30 days). A revocation Intel publishes inside that window
   is not seen offline. Fetch from Intel PCS when that matters.
-* **Intel PCS transport.** TLS 1.3 minimum, HTTPS only, no redirects, the
-  operating system's trust store; no certificate pin. The documents are verified against the Intel SGX Root CA
+* **Intel PCS transport.** TLS 1.3 minimum, HTTPS only, no redirects, at most
+  1 MiB per response, the operating system's trust store, no certificate pin.
+  `HTTPS_PROXY` and `ALL_PROXY` are honoured, as for AMD KDS; unset them to
+  connect directly. The documents are verified against the Intel SGX Root CA
   whatever the transport returned.
 * **The nonce of a relayed quote.** By default it must be the envelope's
   `nonce`. No gateway envelope that relays a backend quote was available when
   this was written, so the default is untested against a live relay; the test
-  vectors are backend envelopes placed at `evidence.tdx` with `--tdx-nonce`.
+  vectors are backend envelopes placed at `evidence.backend` with
+  `--tdx-nonce`.
+* **No end-to-end `VERDICT PASS` test with TDX identity.** The SNP gateway
+  fixture the TDX captures are placed in has a known `FAIL request-binding`,
+  so the tests read the TDX lines of a run whose verdict is FAIL.
 * **GPU evidence** in the backend envelope (`gpu`) is not verified.
 * **Quote version 5, TD 1.5 reports, and quotes without an embedded PCK chain**
   are refused, not verified. There is no test vector for them.
@@ -695,8 +734,10 @@ AMD KDS) plus corrupted variants (tampered nonce, tampered keyset, tampered
 registers) proving each check **fails closed**. `cargo test` runs them
 offline against frozen fixtures — no network needed at test time.
 
-`tests/fixtures/tdx/` holds three real TDX backend captures from two machines
-and the Intel collateral fetched for them; `SOURCES.md` there records every
+`tests/fixtures/tdx/` holds three real TDX backend captures from two machines,
+the Intel collateral fetched for them, and genuine Intel documents that belong
+to something else (another FMSPC, SGX instead of TDX, the Processor CA's CRL,
+documents issued after the verification time); `SOURCES.md` there records every
 source and checksum. `tests/tdx_dcap_captures.rs`, `tests/tdx_dcap_verdict.rs`
 and `tests/cli_tdx_identity.rs` verify them and show that a flipped quote byte,
 a wrong nonce, altered InitData, an altered event log, a PCK chain spliced in

@@ -289,8 +289,8 @@ fn verify_tdx_relay(
     match tdx_dcap::verify_tdx_evidence_binding(node, &verified, nonce) {
         Ok(()) => {
             lines.push(
-                "PASS tdx-evidence-binding report_data = SHA-256(statement)||nonce; keyset_digest; \
-                 event log replays RTMR0-3; relayed registers equal the quote"
+                "PASS tdx-evidence-binding report_data = SHA-256(statement)||nonce; statement purpose; \
+                 keyset_digest; event log digests replay to RTMR0-3; relayed registers equal the quote"
                     .to_string(),
             );
             Ok(verified)

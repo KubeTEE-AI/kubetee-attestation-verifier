@@ -356,16 +356,123 @@ fn collateral_may_not_bring_its_own_pck_chain() {
     );
 }
 
+fn unix(rfc3339: &str) -> u64 {
+    time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339")
+        .unix_timestamp() as u64
+}
+
+fn reject_at(collateral: &kv::tdx_dcap::IntelQuoteCollateral, now: u64) -> String {
+    kv::tdx_dcap::verify_tdx_quote(&A1.quote(), collateral, now, &TdxQuotePolicy::default())
+        .expect_err("must be refused")
+        .to_string()
+}
+
+/// The fixture's dates: TCB info 2026-12-08T16:42:22Z to 2027-01-07T16:42:22Z,
+/// QE identity 16:29:04Z to 16:29:04Z, PCK CRL 16:26:32Z to 16:26:32Z. Each
+/// boundary is hit one second outside, and one second inside passes, so each
+/// date check is exercised on its own.
 #[test]
-fn collateral_is_refused_outside_its_validity_window() {
+fn each_document_is_refused_outside_its_own_validity_window() {
+    let collateral = tdx::collateral();
     let policy = TdxQuotePolicy::default();
-    for (now, label) in [
-        (1_800_000_000u64, "after nextUpdate (2027-01-15)"),
-        (1_790_000_000, "before it was issued (2026-09-21)"),
-    ] {
-        kv::tdx_dcap::verify_tdx_quote(&A1.quote(), &tdx::collateral(), now, &policy)
-            .expect_err(label);
+    let accepted = |now: &str| {
+        kv::tdx_dcap::verify_tdx_quote(&A1.quote(), &collateral, unix(now), &policy)
+            .unwrap_or_else(|error| panic!("{now}: {error}"));
+    };
+
+    // TCB info is the last document issued: the window opens with it.
+    let error = reject_at(&collateral, unix("2026-12-08T16:42:21Z"));
+    assert!(
+        error.contains("TCBInfo issue date is in the future"),
+        "{error}"
+    );
+    accepted("2026-12-08T16:42:22Z");
+
+    // The PCK CRL is the first to expire, then the QE identity, then the TCB
+    // info. At each instant the earlier documents are already out of date,
+    // and the reported reason is the first check in the crate's order.
+    // A CRL is expired at its nextUpdate; the signed documents one second
+    // after theirs.
+    accepted("2027-01-07T16:26:31Z");
+    let error = reject_at(&collateral, unix("2027-01-07T16:26:32Z"));
+    assert!(error.contains("CrlExpired"), "{error}");
+    let error = reject_at(&collateral, unix("2027-01-07T16:29:04Z"));
+    assert!(error.contains("CrlExpired"), "{error}");
+    let error = reject_at(&collateral, unix("2027-01-07T16:29:05Z"));
+    assert!(error.contains("QE Identity expired"), "{error}");
+    let error = reject_at(&collateral, unix("2027-01-07T16:42:22Z"));
+    assert!(error.contains("QE Identity expired"), "{error}");
+    let error = reject_at(&collateral, unix("2027-01-07T16:42:23Z"));
+    assert!(error.contains("TCBInfo expired"), "{error}");
+}
+
+/// Genuine documents for this platform that Intel issued after the
+/// verification time are not yet valid.
+#[test]
+fn documents_issued_after_the_verification_time_are_refused() {
+    // A TD QE identity issued at 18:29:04Z, checked at 17:30:00Z.
+    let later_identity = tdx::foreign("td_qe_identity_later").as_qe_identity();
+    let error = reject_at(&later_identity, NOW_UNIX);
+    assert!(
+        error.contains("QE Identity issue date is in the future"),
+        "{error}"
+    );
+    // A Platform CA PCK CRL with thisUpdate 18:26:35Z. `dcap-qvl` does not
+    // compare a CRL's thisUpdate with the time, so this is refused by this
+    // verifier's own window check and by nothing else.
+    let later_crl = tdx::foreign("pck_crl_platform_ca_later").as_pck_crl();
+    let error = kv::tdx_dcap::verify_tdx_quote(
+        &A1.quote(),
+        &later_crl,
+        NOW_UNIX,
+        &TdxQuotePolicy::default(),
+    )
+    .expect_err("CRL from the future");
+    assert!(matches!(error, TdxDcapError::Collateral(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("outside the collateral validity window"),
+        "{error}"
+    );
+    // Both are accepted once they are valid: they are the right documents.
+    for collateral in [&later_identity, &later_crl] {
+        kv::tdx_dcap::verify_tdx_quote(
+            &A1.quote(),
+            collateral,
+            tdx::LATER_UNIX,
+            &TdxQuotePolicy::default(),
+        )
+        .expect("valid two hours later");
     }
+}
+
+/// Genuine, validly signed Intel documents that belong to something else.
+#[test]
+fn genuine_intel_documents_for_something_else_are_refused() {
+    let at = tdx::LATER_UNIX;
+    // TDX TCB info of another platform family (FMSPC 90c06f000000).
+    let error = reject_at(&tdx::foreign("tdx_tcb_info_other_fmspc").as_tcb_info(), at);
+    assert!(error.contains("Fmspc mismatch"), "{error}");
+    // SGX TCB info for this platform's own FMSPC.
+    let error = reject_at(&tdx::foreign("sgx_tcb_info_same_fmspc").as_tcb_info(), at);
+    assert!(error.contains("TDX quote with non-TDX TCB info"), "{error}");
+    // The SGX QE identity where the TD QE identity belongs.
+    let error = reject_at(&tdx::foreign("sgx_qe_identity").as_qe_identity(), at);
+    assert!(
+        error.contains("Unsupported QE Identity id/version"),
+        "{error}"
+    );
+    // The Processor CA's PCK CRL for a Platform CA certificate: it says
+    // nothing about this certificate, so its revocation status is unknown.
+    let processor_crl = tdx::foreign("pck_crl_processor_ca");
+    let error = reject_at(&processor_crl.as_pck_crl(), at);
+    assert!(error.contains("UnknownRevocationStatus"), "{error}");
+    let mut with_platform_chain = processor_crl.as_pck_crl();
+    with_platform_chain.pck_crl_issuer_chain = tdx::collateral().pck_crl_issuer_chain;
+    let error = reject_at(&with_platform_chain, at);
+    assert!(error.contains("UnknownRevocationStatus"), "{error}");
 }
 
 #[test]
@@ -434,6 +541,36 @@ fn an_edited_statement_fails_the_report_data_binding() {
         bind(&missing, &A1, A1.nonce),
         Err(TdxDcapError::ReportData(_))
     ));
+}
+
+/// A statement the quote commits but that was written for another purpose,
+/// or that names another nonce. No real quote commits such a statement, so
+/// the verified `report_data` is replaced with the edited statement's hash.
+#[test]
+fn a_statement_with_another_purpose_or_nonce_fails() {
+    use sha2::Digest as _;
+    for (from, to, expected) in [
+        (
+            "kubetee.attestation.v1",
+            "kubetee.attestation.v2",
+            "statement purpose",
+        ),
+        ("\"purpose\"", "\"purpos\"", "statement purpose"),
+        (&A1.nonce[..8], "00000000", "statement's nonce"),
+    ] {
+        let mut node = A1.node();
+        let statement = node["report_data_statement"]
+            .as_str()
+            .unwrap()
+            .replace(from, to);
+        let mut quote = verified(&A1);
+        quote.report_data[..32].copy_from_slice(&sha2::Sha256::digest(statement.as_bytes()));
+        node["report_data_statement"] = json!(statement);
+        let error = kv::tdx_dcap::verify_tdx_evidence_binding(&node, &quote, A1.nonce)
+            .expect_err("edited statement");
+        assert!(matches!(error, TdxDcapError::ReportData(_)), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
 }
 
 #[test]

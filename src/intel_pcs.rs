@@ -1,6 +1,8 @@
 //! Intel Provisioning Certification Service (PCS) client: fetches the public
 //! collateral for one TDX quote. Blocking `reqwest` + rustls, HTTPS only,
-//! TLS 1.3 minimum, no redirects.
+//! TLS 1.3 minimum, no redirects, at most [`MAX_PCS_BODY`] bytes per
+//! response. `reqwest`'s default proxy handling applies: `HTTPS_PROXY` and
+//! `ALL_PROXY` are honoured, as they are by the AMD KDS client.
 //!
 //! Nothing fetched here is trusted because of where it came from. Every
 //! document is signed by Intel and [`crate::tdx_dcap::verify_tdx_quote`]
@@ -13,6 +15,10 @@ use crate::tdx_identity::TdxPckCa;
 pub const INTEL_PCS_URL: &str = "https://api.trustedservices.intel.com";
 pub const INTEL_ROOT_CRL_URL: &str =
     "https://certificates.trustedservices.intel.com/IntelSGXRootCA.der";
+
+/// Largest response body this client reads. Intel's documents are a few
+/// kilobytes; the PCK CRLs are the largest and stay far below this.
+pub const MAX_PCS_BODY: u64 = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IntelPcsError {
@@ -56,6 +62,15 @@ pub fn split_signed_document(body: &str, member: &str) -> Option<(String, Vec<u8
     Some((signed.to_string(), signature))
 }
 
+/// Read at most [`MAX_PCS_BODY`] + 1 bytes, so a longer body is detected
+/// without being buffered.
+fn read_capped(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut body = Vec::new();
+    reader.take(MAX_PCS_BODY + 1).read_to_end(&mut body)?;
+    Ok(body)
+}
+
 fn get(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -76,10 +91,18 @@ fn get(
         .find_map(|name| response.headers().get(*name))
         .and_then(|value| value.to_str().ok())
         .and_then(percent_decode);
-    let body = response
-        .bytes()
-        .map_err(|error| IntelPcsError::Http(error.to_string()))?;
-    Ok((body.to_vec(), chain))
+    let too_large = || IntelPcsError::Response {
+        url: url.to_string(),
+        why: format!("response body exceeds {MAX_PCS_BODY} bytes"),
+    };
+    if response.content_length().is_some_and(|n| n > MAX_PCS_BODY) {
+        return Err(too_large());
+    }
+    let body = read_capped(response).map_err(|error| IntelPcsError::Http(error.to_string()))?;
+    if body.len() as u64 > MAX_PCS_BODY {
+        return Err(too_large());
+    }
+    Ok((body, chain))
 }
 
 /// Fetch the root CRL, the PCK CRL for the quote's PCK CA, the TDX TCB info
@@ -170,6 +193,13 @@ mod tests {
         );
         assert_eq!(percent_decode("abc%2"), None);
         assert_eq!(percent_decode("abc%zz"), None);
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_cut_one_byte_past_it() {
+        let body = read_capped(std::io::repeat(0x41)).expect("reads");
+        assert_eq!(body.len() as u64, MAX_PCS_BODY + 1);
+        assert_eq!(read_capped(&b"abc"[..]).expect("reads"), b"abc");
     }
 
     #[test]

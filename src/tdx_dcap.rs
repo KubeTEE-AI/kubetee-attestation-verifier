@@ -51,6 +51,8 @@ const TDX_TEE_TYPE: u32 = 0x81;
 const PCK_PLATFORM_CA_CN: &str = "Intel SGX PCK Platform CA";
 const PCK_PROCESSOR_CA_CN: &str = "Intel SGX PCK Processor CA";
 const INTEL_ORGANIZATION: &str = "Intel Corporation";
+/// The `purpose` a TDX backend puts in the statement its quote commits.
+pub const TDX_STATEMENT_PURPOSE: &str = "kubetee.attestation.v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TdxDcapError {
@@ -424,6 +426,13 @@ pub fn relayed_quote(node: &serde_json::Value) -> Result<Vec<u8>, TdxDcapError> 
 
 /// Replay a TCG2 CC event log (CCEL) into RTMR0..3: SHA-384 extend of each
 /// event's SHA-384 digest, `EV_NO_ACTION` events excluded.
+///
+/// This replays digests only. An event's payload is not hashed against its
+/// digest. Replay stops at the first record whose register is `0xFFFFFFFF`
+/// or whose register and type are both 0, and bytes after that record are
+/// not read. The caller compares the result with the quote's RTMRs, so a log
+/// that was cut short or padded cannot pass unless its digests still replay
+/// to the signed values.
 pub fn replay_event_log(log: &[u8]) -> Result<[[u8; 48]; 4], TdxDcapError> {
     let short = || TdxDcapError::EventLog("record runs past the end of the log".to_string());
     let take = |at: usize, len: usize| -> Result<&[u8], TdxDcapError> {
@@ -498,14 +507,18 @@ fn lenient_base64(encoded: &str) -> Result<Vec<u8>, base64::DecodeError> {
 /// Bind a relayed backend evidence node (`kubetee.tdx-evidence/1`) to a quote
 /// that [`verify_tdx_quote`] accepted.
 ///
+///   * the statement is a JSON object whose `purpose` is
+///     [`TDX_STATEMENT_PURPOSE`] and whose `nonce` is the expected nonce.
 ///   * `report_data[..32] == SHA-256(report_data_statement)` and
 ///     `report_data[32..] == nonce`. A quote minted for another request, or
 ///     an epoch quote with a zero tail, fails: without this a published quote
 ///     of a listed machine could be replayed.
 ///   * the statement's `keyset_digest` equals `sha256(JCS(keyset))`; a node
 ///     without a keyset fails.
-///   * the event log replays to the quote's RTMR0..3; a node without an event
-///     log fails.
+///   * the digests in the event log replay to the quote's RTMR0..3; a node
+///     without an event log fails. Only the digests are replayed: an event's
+///     payload is not hashed against its digest, and nothing here reads a
+///     payload.
 ///   * every register the node relays as JSON (`claims.quote.body` or
 ///     `tdx.regs`) equals the quote's, so the registry match ran on
 ///     authenticated values.
@@ -543,6 +556,18 @@ pub fn verify_tdx_evidence_binding(
             "report_data[..32] is not SHA-256(report_data_statement)".to_string(),
         ));
     }
+    let claims = serde_json::from_str::<serde_json::Value>(statement)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| {
+            TdxDcapError::ReportData("report_data_statement is not a JSON object".to_string())
+        })?;
+    let purpose = claims.get("purpose").and_then(serde_json::Value::as_str);
+    if purpose != Some(TDX_STATEMENT_PURPOSE) {
+        return Err(TdxDcapError::ReportData(format!(
+            "statement purpose is {purpose:?}, expected {TDX_STATEMENT_PURPOSE:?}"
+        )));
+    }
     let nonce = hex::decode(nonce_hex)
         .ok()
         .filter(|nonce| nonce.len() == 32)
@@ -553,6 +578,11 @@ pub fn verify_tdx_evidence_binding(
         return Err(TdxDcapError::ReportData(
             "report_data[32..] is not the expected nonce: the quote was not minted for this request"
                 .to_string(),
+        ));
+    }
+    if claims.get("nonce").and_then(serde_json::Value::as_str) != Some(nonce_hex) {
+        return Err(TdxDcapError::ReportData(
+            "the statement's nonce is not the expected nonce".to_string(),
         ));
     }
 
@@ -566,14 +596,10 @@ pub fn verify_tdx_evidence_binding(
         "sha256:{}",
         hex::encode(Sha256::digest(crate::envelope::jcs(keyset).as_bytes()))
     );
-    let bound = serde_json::from_str::<serde_json::Value>(statement)
-        .ok()
-        .and_then(|statement| {
-            statement
-                .get("keyset_digest")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        })
+    let bound = claims
+        .get("keyset_digest")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
         .ok_or_else(|| TdxDcapError::Keyset("the statement names no keyset_digest".to_string()))?;
     if bound != keyset_digest {
         return Err(TdxDcapError::Keyset(

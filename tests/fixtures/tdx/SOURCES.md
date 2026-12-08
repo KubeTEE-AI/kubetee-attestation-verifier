@@ -26,7 +26,10 @@ apart: the second is the "fresh quote from a listed machine" case.
 
 `initdata.toml` (sha256
 `40ebe4e7e4facedd0e9fe834347aa320ad03586826391fd9e28e1fc8a8afcc50`) is the
-InitData document whose SHA-384 the three quotes carry in `MRCONFIGID`.
+InitData document whose SHA-384 the three quotes carry in `MRCONFIGID`. It is
+evidence: one changed byte changes the digest, so its comments are kept as the
+guests were launched with them, including a line that names two machines of a
+cluster that no longer exists.
 
 ## Intel collateral
 
@@ -47,6 +50,23 @@ The TCB info and QE identity both carry
 `nextUpdate` 2027-01-07, so the tests pin the verification time to
 `2026-12-08T17:30:00Z`. Both machines have FMSPC `00a06d080000` and a Platform
 CA PCK certificate, so one collateral file serves all three quotes.
+
+## Genuine Intel documents that belong to something else
+
+`intel_foreign_20261208.json` (sha256
+`ff36353040efc57dcca4934be07ca3167b6bf46b3d0b70213bba1519f2571883`, fetched
+2026-12-08T19:08:29-32Z; written by `fetch_foreign.py`, which records
+each URL, fetch time and response sha256 inside the file) holds validly signed
+Intel documents for the negative tests. Nothing in it is edited.
+
+| Entry | What it is | Why it must be refused |
+|---|---|---|
+| `tdx_tcb_info_other_fmspc` | TDX TCB info for FMSPC `90c06f000000` | another platform family |
+| `sgx_tcb_info_same_fmspc` | SGX TCB info for FMSPC `00a06d080000` | SGX, not TDX |
+| `sgx_qe_identity` | the SGX QE identity | not the TD QE identity |
+| `pck_crl_processor_ca` | the Processor CA's PCK CRL | the captured PCK certificates come from the Platform CA |
+| `td_qe_identity_later` | the TD QE identity issued 2026-12-08T18:29:04Z | not yet valid at 17:30:00Z; accepted at 19:30:00Z |
+| `pck_crl_platform_ca_later` | the Platform CA PCK CRL with thisUpdate 18:26:35Z | not yet valid at 17:30:00Z; accepted at 19:30:00Z |
 
 The trust anchor is not in this directory: `src/intel_sgx_root_ca.der`
 (sha256 `44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`),

@@ -115,6 +115,52 @@ pub fn collateral() -> kv::tdx_dcap::IntelQuoteCollateral {
     serde_json::from_str(COLLATERAL).expect("Intel collateral fixture")
 }
 
+const FOREIGN: &str = include_str!("../fixtures/tdx/intel_foreign_20261208.json");
+/// Two hours after [`NOW`]: inside the validity window of the fixture
+/// collateral and of the documents in `intel_foreign_20261208.json`.
+pub const LATER_UNIX: u64 = NOW_UNIX + 2 * 3600;
+
+/// One entry of `intel_foreign_20261208.json`: a genuine Intel document that
+/// belongs to something other than the captured quotes at [`NOW`].
+pub struct Foreign(Value);
+
+pub fn foreign(name: &str) -> Foreign {
+    let all: Value = serde_json::from_str(FOREIGN).expect("foreign Intel documents");
+    Foreign(all[name].clone())
+}
+
+impl Foreign {
+    fn text(&self, member: &str) -> String {
+        self.0[member].as_str().expect(member).to_string()
+    }
+    fn bytes(&self, member: &str) -> Vec<u8> {
+        hex::decode(self.text(member)).expect(member)
+    }
+    /// The fixture collateral with this document as its TCB info.
+    pub fn as_tcb_info(&self) -> kv::tdx_dcap::IntelQuoteCollateral {
+        let mut collateral = collateral();
+        collateral.tcb_info = self.text("document");
+        collateral.tcb_info_signature = self.bytes("signature");
+        collateral.tcb_info_issuer_chain = self.text("issuer_chain");
+        collateral
+    }
+    /// The fixture collateral with this document as its QE identity.
+    pub fn as_qe_identity(&self) -> kv::tdx_dcap::IntelQuoteCollateral {
+        let mut collateral = collateral();
+        collateral.qe_identity = self.text("document");
+        collateral.qe_identity_signature = self.bytes("signature");
+        collateral.qe_identity_issuer_chain = self.text("issuer_chain");
+        collateral
+    }
+    /// The fixture collateral with this CRL as its PCK CRL.
+    pub fn as_pck_crl(&self) -> kv::tdx_dcap::IntelQuoteCollateral {
+        let mut collateral = collateral();
+        collateral.pck_crl = self.bytes("crl");
+        collateral.pck_crl_issuer_chain = self.text("issuer_chain");
+        collateral
+    }
+}
+
 pub fn collateral_json() -> Value {
     serde_json::from_str(COLLATERAL).expect("Intel collateral fixture")
 }

@@ -108,7 +108,7 @@ enum Cmd {
         /// does not serve VLEK certificates to verifiers, so a VLEK-signed
         /// report always uses the envelope's chain (or --ark/--asvk/--vlek).
         /// This flag does not cover the CRL: see --amd-crl.
-        #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1)]
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
         kds: bool,
         /// Offline leaf PEM file: the VCEK, or the VLEK (alias --vlek). Skips KDS.
         #[arg(long, alias = "vlek")]
@@ -129,7 +129,7 @@ enum Cmd {
         /// registry record carries `machine_identity` and no
         /// --tdx-collateral file is given. `--intel-pcs=false` makes no
         /// request; an identity-bearing record then fails closed.
-        #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1)]
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
         intel_pcs: bool,
         /// Write the collateral fetched from Intel PCS to this file, for a
         /// later offline run with --tdx-collateral.
@@ -545,4 +545,37 @@ fn pem_first_cert_der(pem: &str) -> Option<Vec<u8>> {
         .next()?;
     let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     STANDARD.decode(b64).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(args: &[&str]) -> (bool, bool) {
+        let cli = Cli::try_parse_from(
+            [
+                "kubetee-attestation-verifier",
+                "verify",
+                "--evidence",
+                "e.json",
+            ]
+            .iter()
+            .chain(args),
+        )
+        .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        match cli.cmd {
+            Cmd::Verify { kds, intel_pcs, .. } => (kds, intel_pcs),
+            _ => unreachable!("verify was parsed"),
+        }
+    }
+
+    /// The help shows `[KDS]` and `[INTEL_PCS]` as optional values, so the
+    /// bare flag has to parse, and to mean true.
+    #[test]
+    fn boolean_fetch_flags_parse_bare_and_with_a_value() {
+        assert_eq!(flags(&[]), (true, true));
+        assert_eq!(flags(&["--kds", "--intel-pcs"]), (true, true));
+        assert_eq!(flags(&["--kds=false", "--intel-pcs=false"]), (false, false));
+        assert_eq!(flags(&["--kds=true", "--intel-pcs=true"]), (true, true));
+    }
 }
