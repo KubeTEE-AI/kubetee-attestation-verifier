@@ -7,6 +7,8 @@
 # Supply-chain hygiene (zizmor-style): actions pinned to full commit SHAs,
 # minimal `contents: read` permissions, no third-party action beyond checkout
 # (toolchain comes from the runner's rustup — no remote install script).
+# `Cargo.lock` is committed and `--locked` makes a build that would change it
+# fail, so CI tests the dependency versions that are in Git.
 name: CI
 
 on:
@@ -21,7 +23,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5 (Node-24 runtime)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Toolchain (stable + rustfmt + clippy)
         run: |
@@ -33,7 +35,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Tests (vectors + fixture captures, offline)
-        run: cargo test
+        run: cargo test --locked
