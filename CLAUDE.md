@@ -17,13 +17,13 @@ Stable Rust (`rust-version = 1.88.0`, edition 2024). CI (`.github/workflows/ci.y
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
 Build the binary with `cargo build --release` (not a CI step).
 
-`Cargo.lock` is gitignored, so `--locked` fails on a fresh clone; consumers (the skill) ship their own lock. Pure-Rust crypto (`sev` with `crypto_nossl`): no OpenSSL, builds on macOS ARM.
+`Cargo.lock` is committed and CI builds with `--locked`. A dependency change is a change to `Cargo.toml` and `Cargo.lock` in the same commit (`cargo update -p <crate>`); dev-dependencies are pinned exactly. Pure-Rust crypto (`sev` with `crypto_nossl`): no OpenSSL, builds on macOS ARM.
 
 ## Hard rules
 

@@ -10,12 +10,12 @@ publish = false
 [dependencies]
 hmac = "0.13.0"
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
-rustls = "0.23"
-sha2 = "0.11.0"
+rustls = "0.23.48"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 # Leaf-certificate SPKI extraction for the verifier-key binding check.
-x509-cert = "0.3.0"
+x509-cert = "0.3.1"
 
 # Dev-only: synthetic self-signed test identities (no production certs).
 [dev-dependencies]
-rcgen = "0.14"
+rcgen = "=0.14.12"
