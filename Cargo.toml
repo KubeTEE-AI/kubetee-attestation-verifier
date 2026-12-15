@@ -49,6 +49,6 @@ x509-cert = { version = "0.3.1", features = ["pem"] }
 # certs; no production identities).
 [dev-dependencies]
 rcgen = "=0.14.12"
-rustls = "=0.23.48"
+rustls = "=0.23.49"
 tokio = { version = "=1.54.1", features = ["macros", "rt", "net", "io-util"] }
 tokio-rustls = "=0.26.6"
