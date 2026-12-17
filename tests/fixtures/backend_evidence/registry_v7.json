@@ -1,0 +1,625 @@
+{
+  "schema": "kubetee.tee-measurements-registry/1",
+  "version": 7,
+  "key_id": "kubetee-measurements-2026-11-25",
+  "key_url": "https://kubetee.ai/.well-known/tee-measurements-signing-key-2026.json",
+  "issued_at": "2026-12-16T11:24:44Z",
+  "policy": {
+    "match": "any-active-record",
+    "match_note": "Observed TEE evidence is legitimate iff its registers match ANY record with status=active and now < valid_until (when set), for the same `tee`. No per-model / per-image pin on the verifier.",
+    "retention": {
+      "generations_per_chain": 2,
+      "chain": "model + role + tee (a chain rolls versions together)",
+      "generation": "one immutable image_ref (content-addressed)",
+      "note": "current + previous generation per chain stay ACTIVE so BOTH verify during AND after a rollout (the old generation keeps matching until the rollout completes, and is the rollback window). A record leaves the allowlist only when a 3rd newer generation lands in its chain (rebuild with --prune), or it is hard-expired / deprecated / revoked. Measurements change only at a rollout: there is no time-based re-capture."
+    },
+    "hard_expiry": "valid_until is OPTIONAL and manual-only (e.g. throwaway canaries); absent = no expiry. A record past valid_until, or with status in {deprecated, revoked, retired}, never matches."
+  },
+  "records": [
+    {
+      "id": "deepseek-v4.1-flash-1214-mtls-evidence-freshgpu-3117f580-20261127-initdata-27ce8887",
+      "model": "deepseek/deepseek-v4.1-flash-1214",
+      "role": "nim-terminator",
+      "subject": "sglang-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "active",
+      "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-freshgpu-initdata-3117f580-20261127@sha256:d0fe5c4296261a9293cdb3c66bf3845087dd7d8eb9f02927d0f77629925edd0f",
+      "captured_at": "2026-12-15T06:38:45Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "27ce8887fb45efd799550d46c0b4aa52df859b00f90db7786fd3c3feced1baf7308ddc11e5a84825e6341f22941444ad",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Observed. All six registers are read from the verified quote named in provenance; MRCONFIGID equals the SHA-384 of the backend's InitData.",
+        "mrconfigid": "hex:27ce8887fb45efd799550d46c0b4aa52df859b00f90db7786fd3c3feced1baf7308ddc11e5a84825e6341f22941444ad",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:f80ad995e64bd161cdab34190426f63c31fe2ccc52f1cea6cb5c4dfdf654799ec9f526eb7e46a3c4bdfa640e0c06ffb4",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-freshgpu-initdata-3117f580-20261127@sha256:d0fe5c4296261a9293cdb3c66bf3845087dd7d8eb9f02927d0f77629925edd0f",
+        "gateway_model": "deepseek/deepseek-v4.1-flash-1214-tee",
+        "checkpoint": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "mrconfigid_observed": true,
+        "registers_observed": [
+          {
+            "captured_at": "2026-12-15T06:38:45Z",
+            "node": "tx-b200-16",
+            "quote_sha256": "sha256:1807d195949b42463fb511e7cd3754d409a3e515f5f41f1c692b9311d69b32a9",
+            "canonical_quote_sha256": "sha256:f7910c1a17d55a0919e4e5786f4a0f37bf405a316f15d3563655147f7573a5b8",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v6/source-captures/deepseek-v4-1-flash-1214-20261215T063845Z/"
+          }
+        ]
+      }
+    },
+    {
+      "captured_at": "2026-11-25T01:28:17Z",
+      "guest": {
+        "kata_commit": "f9cbda4d235b345340bf461e4aaba8c89e841d8d",
+        "kata_deploy_chart": "4.4.0+kubetee.1",
+        "kata_version": "4.4.0",
+        "nvidia_guest_driver": "615.71.09",
+        "ovmf_fd_sha256": "2a2dc2710b0cfafc813310c7e98c67b72b919b8e1572d52a4c79466a2e499226",
+        "ovmf_note": "in-tree lazy-accept OVMF.inteltdx.fd (edk2-stable202608); CAPTURED 2026-11-24 on lu-b300-39 at the exact -bios path this guest launches from (/opt/kata/share/ovmf/OVMF.inteltdx.fd). Matches the lazy-accept pin.",
+        "ovmf_version": "edk2-stable202608",
+        "shim_carried_fixes": [
+          "fix15 (#11649 idempotent block hotplug + stale-fdset reclaim)",
+          "T15/T16 (#13665/#13746 missing-task VM stop)"
+        ],
+        "shim_dropped_fixes": [
+          "fix16 (#13641 inotify) \u2014 consciously dropped",
+          "fix9-12 orphan reaper \u2014 consciously dropped"
+        ],
+        "shim_note": "/opt/kata/runtime-rs/bin/containerd-shim-kata-v2, overlay v4.4.0-fix11649-t15t16-vsocktimeout (branch kubetee-fix11649-t15t16-440)",
+        "shim_overlay_image": "ghcr.io/kubetee-ai/kata-deploy-shim-overlay:v4.4.0-fix11649-t15t16-vsocktimeout@sha256:a8699a8705d95d2287685b59321e70a326cfdb19a54345524edadd6b3635e10c",
+        "shim_sha256": "82cd97b52ac89b6a73871d5ca68b61f840c5d84e030f28b72dc03f9baab9a73a"
+      },
+      "id": "kimi-k3.1-pro-kimi-k31-granian-mtls-45497390909-b8f8015d",
+      "image_ref": "ghcr.io/kubetee-ai/sglang:kimi-k31-granian-mtls-45497390909-b8f8015d@sha256:68cb8790dd1a959831f9bb10403c6f68142ddf9b5963722d3aa2b5b3f1cf59cb",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "files": {
+          "aa.toml": "token_configs.kbs.url = https://kbs.kubetee.ai",
+          "cdh.toml": "kbc.name = cc_kbc, kbc.url = https://kbs.kubetee.ai",
+          "policy.rego": "agent_policy defaults; ExecProcessRequest=false, WriteStreamRequest=false, ReadStreamRequest=true"
+        },
+        "host_data_prefix32": "0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f934",
+        "host_data_semantics": "kata4-sha384-uncompressed-initdata-toml-prefix32",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "role": "image-gen",
+        "sha384": "0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f9341d772b9e3e9c4fe4d824613cc19e6e0b"
+      },
+      "measurements": {
+        "mrconfigid": "hex:0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f9341d772b9e3e9c4fe4d824613cc19e6e0b",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:14f01287aefb3ac196451163aa8cf68cc1635083b24eb317256288815a5b48bbe7cdf2e2395ebf0474b3e528d2004014",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "model": "moonshotai/kimi-k3.1-pro",
+      "provenance": {
+        "_quote_minting_image": "The TDX quote whose MRTD/RTMR0-3/MRCONFIGID this record pins was minted by THIS image (run 45497390909, source b8f8015d3291). Source b8f8015d3291 adds the in-guest GET /kubetee/evidence route (root path) over the ab5a17e89e64 strict-mTLS transport. The in-app route does not affect the guest's launch registers (see measurements._capture), so an earlier transport-only canary and this one share identical MRTD/RTMR.",
+        "amd64_manifest_digest": "sha256:68cb8790dd1a959831f9bb10403c6f68142ddf9b5963722d3aa2b5b3f1cf59cb",
+        "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45497390909",
+        "image_ref": "ghcr.io/kubetee-ai/sglang:kimi-k31-granian-mtls-45497390909-b8f8015d@sha256:68cb8790dd1a959831f9bb10403c6f68142ddf9b5963722d3aa2b5b3f1cf59cb",
+        "pending_roll_image": "ghcr.io/kubetee-ai/sglang:kimi-k31-granian-mtls-45514864315-f3683545@sha256:8cb76869163f94ec190e3431a2f26e440da00e60e454f2fd7ce6ad504661c095 (source f3683545f8cf, run 45514864315) \u2014 adds the /v1/kubetee/evidence alias for the LiteLLM gateway relay path; same launch registers as above (in-app route), scheduled roll.",
+        "source_commit": "b8f8015d329182a8d973aacc71e3d7ca371a5e22",
+        "source_repo": "https://github.com/KubeTEE-AI/sglang",
+        "source_repo_note": "KubeTEE SGLang fork (public fork of sgl-project/sglang); default branch kubetee/mimo-penfix",
+        "superseded_canary": "ghcr.io/kubetee-ai/sglang:kimi-k31-granian-mtls-45228495550-bf52f822@sha256:d808dd7bec0d1ebb3f6942e47f636a69c57ec4d74497eaad4a81030da0a0437a (transport-only canary bf52f8223b88, run 45228495550) \u2014 the strict-mTLS transport validated live 2026-11-23; rolled out in favor of the quote-minting canary above.",
+        "transport_branch": "kubetee/kimi-k31-granian-mtls-day0",
+        "transport_fix_commit": "ab5a17e89e64",
+        "transport_overlay_base_images": [
+          {
+            "base": "sgl-project/sglang release/v0.5.23 @ 297e54fd105e974cdf401e5b4d20253a22c16f90",
+            "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45354817361",
+            "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-297e54fd-20261124@sha256:c2be72ebf5b2d5c892add32ef4636858a303ff53c55a5df0b67bf88657c9a58b",
+            "model_layer_patches": "none",
+            "tag": "mtls-297e54fd-20261124"
+          },
+          {
+            "base": "sgl-project/sglang nightly-cu134-20261122-3117f58 @ 3117f5801752bfd8ea9aee8d3ba3dff8562378fd",
+            "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45359236784",
+            "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-3117f580-20261124@sha256:7978ad60c3f7b64c24993eed747eeea1d0e1be6396f4bb9357a1c19934419348",
+            "model_layer_patches": "none",
+            "tag": "mtls-3117f580-20261124",
+            "upstream_base_image": "lmsysorg/sglang:nightly-cu134-20261122-3117f58@sha256:ffb8652016b1b895cd2dee12f6bffcb7a5fa65af71378e1018c9f702faa05063"
+          }
+        ],
+        "validated_at": "2026-11-25",
+        "validated_on": "kimi-k3-1-pro-sglang-b300-cc-0 (lu-b300-39)"
+      },
+      "role": "nim-terminator",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "retired",
+      "subject": "sglang-strict-mtls-backend",
+      "tee": "tdx",
+      "retired": {
+        "on": "2026-12-10",
+        "reason": "Both Kimi K3.1 Pro backends (lu-b300-39, lu-b300-40) run the InitData of record kimi-k3.1-pro-mtls-evidence-freshgpu-3117f580-20261127-initdata-ed5d68f2, observed in their quotes on 2026-12-10; no backend runs this MRCONFIGID."
+      }
+    },
+    {
+      "id": "kimi-k3.1-pro-mtls-evidence-freshgpu-3117f580-20261127-initdata-ed5d68f2",
+      "model": "moonshotai/kimi-k3.1-pro",
+      "role": "nim-terminator",
+      "subject": "sglang-strict-mtls-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "active",
+      "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-freshgpu-initdata-3117f580-20261127@sha256:d0fe5c4296261a9293cdb3c66bf3845087dd7d8eb9f02927d0f77629925edd0f",
+      "captured_at": "2026-12-08T17:00:16Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "ed5d68f2999a99e0df9a1537c756feab06bd6ba613e771668d6bc6f88f5c963354979cee3acd0616c8d7540a58cc5399",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Observed. Derived in revision 4 from the quote named in provenance.registers_observed; after the restart, quotes from both backends (provenance.observed_after_restart) show all six registers, MRCONFIGID included, exactly as declared here.",
+        "mrconfigid": "hex:ed5d68f2999a99e0df9a1537c756feab06bd6ba613e771668d6bc6f88f5c963354979cee3acd0616c8d7540a58cc5399",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:14f01287aefb3ac196451163aa8cf68cc1635083b24eb317256288815a5b48bbe7cdf2e2395ebf0474b3e528d2004014",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-freshgpu-initdata-3117f580-20261127@sha256:d0fe5c4296261a9293cdb3c66bf3845087dd7d8eb9f02927d0f77629925edd0f",
+        "mrconfigid_observed": true,
+        "derived_from": "kimi-k3.1-pro-kimi-k31-granian-mtls-45497390909-b8f8015d",
+        "registers_observed": {
+          "captured_at": "2026-12-08T17:00:16Z",
+          "quote_sha256": "sha256:1440468eabb1359a2aa00af0d8a695843676deecec626cacad00a1b1a4caa5a0",
+          "canonical_quote_sha256": "sha256:475c2ec05d16b187e4124f4cb9a721220887bae58e3042af7aad806abe7184b8",
+          "tdx_tcb_status": "UpToDate",
+          "qe_tcb_status": "UpToDate",
+          "tdx_module_status": "UpToDate",
+          "evidence": "KubeTEE-AI/kubetee-website#42 at 662abfbfc6b596aa9c9f3b6fd3162da4402db144, captures/registry-v4/kimi-k3-1-pro-20261208T170016Z/"
+        },
+        "derivation": "At this restart the backend changes only its InitData: same image, runtime class, kernel parameters and VM size. A capture after the restart replaces this record.",
+        "observed_after_restart": [
+          {
+            "captured_at": "2026-12-10T17:58:27Z",
+            "node": "lu-b300-39",
+            "quote_sha256": "sha256:56382a8f0bdc4a729e766af597ae636ecb668ce9b06a1dffaeb628858e9745bb",
+            "canonical_quote_sha256": "sha256:5886ce32d7e4c581c0346ed540632d7dbca35c7d043a0ef7784df57b6a7f55a3",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v5/source-captures/kimi-k3-1-pro-lu-b300-39-20261210T175827Z/"
+          },
+          {
+            "captured_at": "2026-12-10T18:04:33Z",
+            "node": "lu-b300-40",
+            "quote_sha256": "sha256:45e17e61d2620f9f74fc1f5d6f6ae5f38405e56818f951238d135c316d296f33",
+            "canonical_quote_sha256": "sha256:2d935f90f50994e4ea772cffd2ef73830d061349e2ef71a7e455cf97fcd32d1a",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v5/source-captures/kimi-k3-1-pro-lu-b300-40-20261210T180433Z/"
+          }
+        ]
+      }
+    },
+    {
+      "captured_at": "2026-11-25T17:41:08Z",
+      "guest": {
+        "kata_commit": "f9cbda4d235b345340bf461e4aaba8c89e841d8d",
+        "kata_deploy_chart": "4.4.0+kubetee.1",
+        "kata_version": "4.4.0",
+        "kernel_params_note": "agent.guest_components_rest_api=all is set on this guest (measured into RTMR1) -- required for the in-guest evidence surface (GET 127.0.0.1:8006/aa/evidence) that /kubetee/evidence relays.",
+        "nvidia_guest_driver": "615.71.09",
+        "ovmf_fd_sha256": "2a2dc2710b0cfafc813310c7e98c67b72b919b8e1572d52a4c79466a2e499226",
+        "ovmf_note": "in-tree lazy-accept OVMF.inteltdx.fd (edk2-stable202608); CAPTURED 2026-11-25 on tx-b200-16 at the exact -bios path this guest launches from (/opt/kata/share/ovmf/OVMF.inteltdx.fd). Matches the lazy-accept pin and the lu-b300-39 capture.",
+        "ovmf_version": "edk2-stable202608",
+        "shim_carried_fixes": [
+          "fix15 (#11649 idempotent block hotplug + stale-fdset reclaim)",
+          "T15/T16 (#13665/#13746 missing-task VM stop)"
+        ],
+        "shim_dropped_fixes": [
+          "fix16 (#13641 inotify) -- consciously dropped",
+          "fix9-12 orphan reaper -- consciously dropped"
+        ],
+        "shim_note": "/opt/kata/runtime-rs/bin/containerd-shim-kata-v2, overlay v4.4.0-fix11649-t15t16-vsocktimeout (branch kubetee-fix11649-t15t16-440); CAPTURED 2026-11-25 on tx-b200-16",
+        "shim_overlay_image": "ghcr.io/kubetee-ai/kata-deploy-shim-overlay:v4.4.0-fix11649-t15t16-vsocktimeout@sha256:a8699a8705d95d2287685b59321e70a326cfdb19a54345524edadd6b3635e10c",
+        "shim_sha256": "82cd97b52ac89b6a73871d5ca68b61f840c5d84e030f28b72dc03f9baab9a73a"
+      },
+      "id": "mimo-v2.6-pro-mtls-evidence-3117f580-20261125-d12bfac",
+      "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-3117f580-20261125@sha256:982c8c10f59c5e8fb724a9cc5d67e8f777c5fde36704d79a5e0dba5f727a9590",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "files": {
+          "aa.toml": "token_configs.kbs.url = https://kbs.kubetee.ai",
+          "cdh.toml": "kbc.name = cc_kbc, kbc.url = https://kbs.kubetee.ai",
+          "policy.rego": "agent_policy defaults; ExecProcessRequest=false, WriteStreamRequest=false, ReadStreamRequest=true"
+        },
+        "host_data_prefix32": "0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f934",
+        "host_data_semantics": "kata4-sha384-uncompressed-initdata-toml-prefix32",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "role": "image-gen",
+        "sha384": "0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f9341d772b9e3e9c4fe4d824613cc19e6e0b"
+      },
+      "measurements": {
+        "_capture": "Captured from the live guest over strict mTLS GET /kubetee/evidence?role=nim-terminator (2026-11-25T17:41:08Z), parsed from the quote TDINFO. report_data = SHA-256(JCS epoch statement) || 0^32 (verified MATCH). MRCONFIGID = SHA-384(InitData TOML) || 0^16 (byte-exact MATCH). CCEL replay (24 records, 22 extended, TDX SHA-384(RTMR||digest)) reproduces RTMR0-3 exactly (ALL MATCH). RTMR0 is node/host-firmware specific (this guest on tx-b200-16) and legitimately differs from the lu-b300-40 Kimi capture; MRTD/MRCONFIGID/RTMR1/RTMR2/RTMR3 match it. This is why the registry matches ANY active record rather than one pinned register set.",
+        "mrconfigid": "hex:0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f9341d772b9e3e9c4fe4d824613cc19e6e0b",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:e5f1d7d291f34258fec25a5ba409a9b3a7a17d7057756fa556b22fad5e8d76d47f50be3d294d210e85039bacc57b1e19",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "model": "xiaomi/mimo-v2.6-pro",
+      "provenance": {
+        "_quote_minting_image": "The TDX quote whose MRTD/RTMR0-3/MRCONFIGID this record pins was minted by THIS image (run 45639037187, source d12bfac). It carries the in-guest GET /kubetee/evidence route over the mtls-3117f580 strict-mTLS transport. The in-app route does not affect the guest's launch registers (see measurements._capture).",
+        "amd64_manifest_digest": "sha256:982c8c10f59c5e8fb724a9cc5d67e8f777c5fde36704d79a5e0dba5f727a9590",
+        "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45639037187",
+        "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-3117f580-20261125@sha256:982c8c10f59c5e8fb724a9cc5d67e8f777c5fde36704d79a5e0dba5f727a9590",
+        "source_commit": "d12bfac85c87076fd80983751d4f10f5dcb5c377",
+        "source_commit_note": "d12bfac85c87076fd80983751d4f10f5dcb5c377 -- ports the in-guest GET /kubetee/evidence route (kubetee_evidence.py + http_server.py mount, patch 0005-evidence-route) onto the strict-mTLS transport base",
+        "source_repo": "https://github.com/KubeTEE-AI/sglang",
+        "source_repo_note": "KubeTEE SGLang fork (public fork of sgl-project/sglang)",
+        "transport_branch": "kubetee-overlay",
+        "transport_overlay_base_images": [
+          {
+            "base": "sgl-project/sglang nightly-cu134-20261122-3117f58 @ 3117f5801752bfd8ea9aee8d3ba3dff8562378fd",
+            "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45359236784",
+            "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-3117f580-20261124@sha256:7978ad60c3f7b64c24993eed747eeea1d0e1be6396f4bb9357a1c19934419348",
+            "model_layer_patches": "none",
+            "tag": "mtls-3117f580-20261124",
+            "upstream_base_image": "lmsysorg/sglang:nightly-cu134-20261122-3117f58@sha256:ffb8652016b1b895cd2dee12f6bffcb7a5fa65af71378e1018c9f702faa05063"
+          }
+        ],
+        "validated_at": "2026-11-25",
+        "validated_on": "mimo-v2-6-pro-rl-sglang-b200-cc-0 (tx-b200-16, na-us-dallas-132)"
+      },
+      "role": "nim-terminator",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "retired",
+      "subject": "sglang-strict-mtls-backend",
+      "tee": "tdx",
+      "retired": {
+        "on": "2026-12-10",
+        "reason": "MiMo V2.6 Pro was retired on 2026-12-10; no backend runs it."
+      }
+    },
+    {
+      "captured_at": "2026-11-26T10:28:53Z",
+      "guest": {
+        "kata_commit": "f9cbda4d235b345340bf461e4aaba8c89e841d8d",
+        "kata_deploy_chart": "4.4.0+kubetee.1",
+        "kata_version": "4.4.0",
+        "kernel_params_note": "agent.guest_components_rest_api=all is set on this guest (measured into RTMR1) -- required for the in-guest evidence surface (GET 127.0.0.1:8006/aa/evidence) that /kubetee/evidence relays.",
+        "nvidia_guest_driver": "615.71.09",
+        "ovmf_fd_sha256": "2a2dc2710b0cfafc813310c7e98c67b72b919b8e1572d52a4c79466a2e499226",
+        "ovmf_note": "in-tree lazy-accept OVMF.inteltdx.fd (edk2-stable202608); CAPTURED 2026-11-25 on tx-b200-16 at the exact -bios path this guest launches from (/opt/kata/share/ovmf/OVMF.inteltdx.fd). Matches the lazy-accept pin and the lu-b300-39 capture.",
+        "ovmf_version": "edk2-stable202608",
+        "shim_carried_fixes": [
+          "fix15 (#11649 idempotent block hotplug + stale-fdset reclaim)",
+          "T15/T16 (#13665/#13746 missing-task VM stop)"
+        ],
+        "shim_dropped_fixes": [
+          "fix16 (#13641 inotify) -- consciously dropped",
+          "fix9-12 orphan reaper -- consciously dropped"
+        ],
+        "shim_note": "/opt/kata/runtime-rs/bin/containerd-shim-kata-v2, overlay v4.4.0-fix11649-t15t16-vsocktimeout (branch kubetee-fix11649-t15t16-440); CAPTURED 2026-11-25 on tx-b200-16",
+        "shim_overlay_image": "ghcr.io/kubetee-ai/kata-deploy-shim-overlay:v4.4.0-fix11649-t15t16-vsocktimeout@sha256:a8699a8705d95d2287685b59321e70a326cfdb19a54345524edadd6b3635e10c",
+        "shim_sha256": "82cd97b52ac89b6a73871d5ca68b61f840c5d84e030f28b72dc03f9baab9a73a"
+      },
+      "id": "mimo-v2.6-pro-mtls-evidence-3117f580-20261125-lub30040",
+      "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-3117f580-20261125@sha256:982c8c10f59c5e8fb724a9cc5d67e8f777c5fde36704d79a5e0dba5f727a9590",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "files": {
+          "aa.toml": "token_configs.kbs.url = https://kbs.kubetee.ai",
+          "cdh.toml": "kbc.name = cc_kbc, kbc.url = https://kbs.kubetee.ai",
+          "policy.rego": "agent_policy defaults; ExecProcessRequest=false, WriteStreamRequest=false, ReadStreamRequest=true"
+        },
+        "host_data_prefix32": "0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f934",
+        "host_data_semantics": "kata4-sha384-uncompressed-initdata-toml-prefix32",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "role": "image-gen",
+        "sha384": "0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f9341d772b9e3e9c4fe4d824613cc19e6e0b"
+      },
+      "measurements": {
+        "_capture": "Captured 2026-11-26T10:28:53Z from the live lu-b300-40 guest (mimo-v2-6-pro-rl-sglang-b300-cc-0) via the gateway hardware-evidence relay (X-KubeTEE-Backend-Evidence, kubetee.tdx-evidence/1), parsed from the TDX quote TDINFO (no pod disruption). MRCONFIGID = SHA-384(InitData TOML) || 0^16 (byte-exact match to the tx-b200-16 record). MRTD/RTMR1/RTMR2/RTMR3 byte-identical to the tx-b200-16 MiMo record and the lu-b300-39 Kimi record (identical guest launch stack). RTMR0 is node/host-firmware specific and is DISTINCT on lu-b300-40 (f448be9c...) -- the only register that legitimately differs per node. This record exists because any-active-record matching treats RTMR0 as an enforcing field, so each (model x node) launch needs its own record. Direct strict-mTLS GET /kubetee/evidence is currently blocked (eastwest-bench-client cert expired 2026-11-11); captured via the gateway relay instead. CCEL replay cross-check not re-run here (register identity + MRCONFIGID binding are byte-exact against the twin record).",
+        "mrconfigid": "hex:0484a58e5927efd31bf871c74bcc9f1768f4335bb92340176989b3c5b320f9341d772b9e3e9c4fe4d824613cc19e6e0b",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:f448be9c9b0a239e72852dc0711f87593a961823318ece53123693e555c08ee4fdd5908d9f12dafbc251f0b4ef19ef0b",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "model": "xiaomi/mimo-v2.6-pro",
+      "provenance": {
+        "_quote_minting_image": "The TDX quote whose MRTD/RTMR0-3/MRCONFIGID this record pins was minted by THIS image (run 45639037187, source d12bfac) on the lu-b300-40 node. Same immutable image as the tx-b200-16 MiMo record; MRTD + MRCONFIGID + RTMR1/2/3 are byte-identical to it across the two nodes (identical guest launch stack), differing only in node-specific RTMR0.",
+        "amd64_manifest_digest": "sha256:982c8c10f59c5e8fb724a9cc5d67e8f777c5fde36704d79a5e0dba5f727a9590",
+        "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45639037187",
+        "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-3117f580-20261125@sha256:982c8c10f59c5e8fb724a9cc5d67e8f777c5fde36704d79a5e0dba5f727a9590",
+        "source_commit": "d12bfac85c87076fd80983751d4f10f5dcb5c377",
+        "source_commit_note": "d12bfac85c87076fd80983751d4f10f5dcb5c377 -- ports the in-guest GET /kubetee/evidence route (kubetee_evidence.py + http_server.py mount, patch 0005-evidence-route) onto the strict-mTLS transport base",
+        "source_repo": "https://github.com/KubeTEE-AI/sglang",
+        "source_repo_note": "KubeTEE SGLang fork (public fork of sgl-project/sglang)",
+        "transport_branch": "kubetee-overlay",
+        "transport_overlay_base_images": [
+          {
+            "base": "sgl-project/sglang nightly-cu134-20261122-3117f58 @ 3117f5801752bfd8ea9aee8d3ba3dff8562378fd",
+            "build_run": "https://github.com/KubeTEE-AI/sglang/actions/runs/45359236784",
+            "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-3117f580-20261124@sha256:7978ad60c3f7b64c24993eed747eeea1d0e1be6396f4bb9357a1c19934419348",
+            "model_layer_patches": "none",
+            "tag": "mtls-3117f580-20261124",
+            "upstream_base_image": "lmsysorg/sglang:nightly-cu134-20261122-3117f58@sha256:ffb8652016b1b895cd2dee12f6bffcb7a5fa65af71378e1018c9f702faa05063"
+          }
+        ],
+        "validated_at": "2026-11-26",
+        "validated_on": "mimo-v2-6-pro-rl-sglang-b300-cc-0 (lu-b300-40, eu-lu-luxembourg-133)"
+      },
+      "role": "nim-terminator",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "retired",
+      "subject": "sglang-strict-mtls-backend",
+      "tee": "tdx",
+      "retired": {
+        "on": "2026-12-10",
+        "reason": "MiMo V2.6 Pro was retired on 2026-12-10; no backend runs it."
+      }
+    },
+    {
+      "id": "mimo-v2.6-pro-mtls-evidence-freshgpu-3117f580-20261127-initdata-e76d27ac",
+      "model": "xiaomi/mimo-v2.6-pro",
+      "role": "nim-terminator",
+      "subject": "sglang-strict-mtls-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "retired",
+      "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-freshgpu-initdata-3117f580-20261127@sha256:d0fe5c4296261a9293cdb3c66bf3845087dd7d8eb9f02927d0f77629925edd0f",
+      "captured_at": "2026-12-08T17:08:55Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "e76d27ac08cc7059d6bbd698851ee16a3e7de37ece1242787f7fe9ad143363184b802f654a220035430a92f7f91fe63e",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Derived. MRTD and RTMR0-3 observed in the quote named in provenance; MRCONFIGID is the SHA-384 of the backend's new InitData, not yet observed.",
+        "mrconfigid": "hex:e76d27ac08cc7059d6bbd698851ee16a3e7de37ece1242787f7fe9ad143363184b802f654a220035430a92f7f91fe63e",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:e5f1d7d291f34258fec25a5ba409a9b3a7a17d7057756fa556b22fad5e8d76d47f50be3d294d210e85039bacc57b1e19",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/sglang:mtls-evidence-freshgpu-initdata-3117f580-20261127@sha256:d0fe5c4296261a9293cdb3c66bf3845087dd7d8eb9f02927d0f77629925edd0f",
+        "mrconfigid_observed": false,
+        "derived_from": "mimo-v2.6-pro-mtls-evidence-3117f580-20261125-d12bfac",
+        "registers_observed": {
+          "captured_at": "2026-12-08T17:08:55Z",
+          "quote_sha256": "sha256:9b166d71ec11eb0c5a4227ab6800e848e33618a5189affe9ec8d343a3465f6b3",
+          "canonical_quote_sha256": "sha256:5601b3b0c653be17a6a90c21f40cb23aafd46e30ce29d042348c28215c7f90ee",
+          "tdx_tcb_status": "UpToDate",
+          "qe_tcb_status": "UpToDate",
+          "tdx_module_status": "UpToDate",
+          "evidence": "KubeTEE-AI/kubetee-website#42 at 662abfbfc6b596aa9c9f3b6fd3162da4402db144, captures/registry-v4/mimo-v2-6-pro-20261208T170855Z/"
+        },
+        "derivation": "At this restart the backend changes only its InitData: same image, runtime class, kernel parameters and VM size. A capture after the restart replaces this record."
+      },
+      "retired": {
+        "on": "2026-12-10",
+        "reason": "MiMo V2.6 Pro was retired on 2026-12-10; no backend runs it."
+      }
+    },
+    {
+      "id": "minimax-h3-image-vllm-omni-v0.34.0-kubetee-14d4fb9b76a5-202612100740-initdata-0ea758e8",
+      "model": "minimaxai/minimax-h3-image",
+      "role": "nim-terminator",
+      "subject": "vllm-omni-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "active",
+      "image_ref": "ghcr.io/kubetee-ai/vllm-omni:v0.34.0-kubetee-14d4fb9b76a5-202612100740@sha256:36de68e4fcb28e40d4ba3cbd995f81c4144381e587070b5322460910998b0184",
+      "captured_at": "2026-12-10T17:57:47Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "0ea758e8a14e4be5b192fea02f1d29629863e58e92dffee22566a3994a8821cb78bface1dda3e07ebc097024b105f972",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Observed. All six registers are read from the verified quote named in provenance; MRCONFIGID equals the SHA-384 of the backend's InitData.",
+        "mrconfigid": "hex:0ea758e8a14e4be5b192fea02f1d29629863e58e92dffee22566a3994a8821cb78bface1dda3e07ebc097024b105f972",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:2cb333583c7c29557099bea11d59ff23bc74c67b7d96c25980469c78f89bffd4adeea510ee4851771128f39c8efe240b",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/vllm-omni:v0.34.0-kubetee-14d4fb9b76a5-202612100740@sha256:36de68e4fcb28e40d4ba3cbd995f81c4144381e587070b5322460910998b0184",
+        "gateway_model": "minimaxai/minimax-h3-image-tee",
+        "mrconfigid_observed": true,
+        "registers_observed": [
+          {
+            "captured_at": "2026-12-10T17:57:47Z",
+            "node": "tx-b200-16",
+            "quote_sha256": "sha256:a7a8030f29f639341be520ddf6829feb9f6187876538e24250c793c0438a0988",
+            "canonical_quote_sha256": "sha256:9e17f0187d51be6cc7c259e9c8e55c1d974776e40ef47e8ff73d6bcb04ef17bc",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v5/source-captures/minimax-h3-image-20261210T175747Z/"
+          }
+        ]
+      }
+    },
+    {
+      "id": "minimax-h3-vllm-omni-v0.34.0-kubetee-14d4fb9b76a5-202612100740-initdata-46cd3059",
+      "model": "minimaxai/minimax-h3",
+      "role": "nim-terminator",
+      "subject": "vllm-omni-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "active",
+      "image_ref": "ghcr.io/kubetee-ai/vllm-omni:v0.34.0-kubetee-14d4fb9b76a5-202612100740@sha256:36de68e4fcb28e40d4ba3cbd995f81c4144381e587070b5322460910998b0184",
+      "captured_at": "2026-12-10T18:01:12Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "46cd305957baf63e8718ff9041701add46cc96054278137b3a262a805761fb7daa37b4fc53a983ba74f9b8ba0135816a",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Observed. All six registers are read from the verified quote named in provenance; MRCONFIGID equals the SHA-384 of the backend's InitData.",
+        "mrconfigid": "hex:46cd305957baf63e8718ff9041701add46cc96054278137b3a262a805761fb7daa37b4fc53a983ba74f9b8ba0135816a",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:2cb333583c7c29557099bea11d59ff23bc74c67b7d96c25980469c78f89bffd4adeea510ee4851771128f39c8efe240b",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/vllm-omni:v0.34.0-kubetee-14d4fb9b76a5-202612100740@sha256:36de68e4fcb28e40d4ba3cbd995f81c4144381e587070b5322460910998b0184",
+        "gateway_model": "minimaxai/minimax-h3-tee",
+        "mrconfigid_observed": true,
+        "registers_observed": [
+          {
+            "captured_at": "2026-12-10T18:01:12Z",
+            "node": "tx-b200-16",
+            "quote_sha256": "sha256:febddd6ec599350dacdb32f8ac815f7bb53c4cd7294e548fa8f6fc5e55976006",
+            "canonical_quote_sha256": "sha256:3bfe3b20bfae3b2be744e81a04aec374f499a5c75eeb78ea9d3ee2f4733386b1",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v5/source-captures/minimax-h3-20261210T180112Z/"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reax-1.4-reax14-e032d409053a-r48508093542-1-initdata-9d3de4f4",
+      "model": "decisionmodels/reax-1.4",
+      "role": "nim-terminator",
+      "subject": "reax-engine-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "active",
+      "image_ref": "ghcr.io/kubetee-ai/reax-engine:reax14-e032d409053a-r48508093542-1@sha256:1d53073ab2c8d4954da25bc321bcd335da8e7061030088b8aee44c1881c6a7b6",
+      "captured_at": "2026-12-10T17:57:24Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "9d3de4f4db7b0da53e15959f850712582f284504dcb5c3f6be81b1505a36ab5aa84d98614d4ae475892238478799965b",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Observed. All six registers are read from the verified quote named in provenance; MRCONFIGID equals the SHA-384 of the backend's InitData.",
+        "mrconfigid": "hex:9d3de4f4db7b0da53e15959f850712582f284504dcb5c3f6be81b1505a36ab5aa84d98614d4ae475892238478799965b",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:d1954605ebe87863936274dd101dce1c8fa33a24b7cc55c4fc81e1ed79315be1b14d7df8dbe9ca165b98bd176e8644bb",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/reax-engine:reax14-e032d409053a-r48508093542-1@sha256:1d53073ab2c8d4954da25bc321bcd335da8e7061030088b8aee44c1881c6a7b6",
+        "gateway_model": "decisionmodels/reax-1.4-tee",
+        "mrconfigid_observed": true,
+        "registers_observed": [
+          {
+            "captured_at": "2026-12-10T17:57:24Z",
+            "node": "tx-b200-16",
+            "quote_sha256": "sha256:cf0964df3579c3ed27264a4ffc98697644cd1da185b63942115fcea73f449e34",
+            "canonical_quote_sha256": "sha256:9908267b6549aba318d32ab10aa980a09a025caecfe8c3babed0b681cbf7d060",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v5/source-captures/reax-1-4-20261210T175724Z/"
+          }
+        ]
+      }
+    },
+    {
+      "id": "reax-1.5-reax15-1d32244f3d7e-r49347764497-1-initdata-89e45709",
+      "model": "decisionmodels/reax-1.5",
+      "role": "nim-terminator",
+      "subject": "reax-engine-backend",
+      "tee": "tdx",
+      "runtime_class": "kata-qemu-nvidia-gpu-tdx-runtime-rs",
+      "status": "active",
+      "image_ref": "ghcr.io/kubetee-ai/reax-engine:reax15-1d32244f3d7e-r49347764497-1@sha256:c01576438fa25e237aa6e51440477d7bf4214a5be0b90a375c4947010a2a1a7c",
+      "captured_at": "2026-12-16T11:14:10Z",
+      "initdata": {
+        "algorithm": "sha384",
+        "annotation": "io.katacontainers.config.hypervisor.cc_init_data",
+        "role": "image-gen",
+        "kbs_url": "https://kbs.kubetee.ai",
+        "sha384": "89e4570912b769dfdb9a8e11109cdf5412bf31dd6ad57199097800965bd15883e1b5ef27f7c18bd59bfdbe102e54fa0d",
+        "text": "not published; MRCONFIGID is its SHA-384"
+      },
+      "measurements": {
+        "_capture": "Observed. All six registers are read from the verified quote named in provenance; MRCONFIGID equals the SHA-384 of the backend's InitData.",
+        "mrconfigid": "hex:89e4570912b769dfdb9a8e11109cdf5412bf31dd6ad57199097800965bd15883e1b5ef27f7c18bd59bfdbe102e54fa0d",
+        "mrtd": "hex:382d7bb61e152a5cc6eb22922a4dc9d33025211e24ec199fe38d6233c39cd86bf633e3c4f6e62393cf7ce6da91069ca0",
+        "rtmr0": "hex:d1954605ebe87863936274dd101dce1c8fa33a24b7cc55c4fc81e1ed79315be1b14d7df8dbe9ca165b98bd176e8644bb",
+        "rtmr1": "hex:97fa8ac275f656b876de7c68709608bfe6ace60b58a3b8fb6e990c15bd8711ce8807ed86956f39b62afb9a9daee80227",
+        "rtmr2": "hex:77903a48ffcc66809d3f01a9853186ac08bc0081d06e4d05a0e0307450188e08d9f21b9c77e6747df0a90e65d7e3bff9",
+        "rtmr3": "hex:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "provenance": {
+        "image_ref": "ghcr.io/kubetee-ai/reax-engine:reax15-1d32244f3d7e-r49347764497-1@sha256:c01576438fa25e237aa6e51440477d7bf4214a5be0b90a375c4947010a2a1a7c",
+        "gateway_model": "decisionmodels/reax-1.5-tee",
+        "checkpoint": "decisionmodels/REAX-1.5",
+        "mrconfigid_observed": true,
+        "registers_observed": [
+          {
+            "captured_at": "2026-12-16T11:14:10Z",
+            "node": "tx-b200-16",
+            "quote_sha256": "sha256:479cccc4c962272da2fe0923272441864c0febc6abdc55c7f031c0339c7c5772",
+            "canonical_quote_sha256": "sha256:201777c6c47d466903c1014bac8b7af6d23a7b86465d6d3c21a9e91eea0769ae",
+            "tdx_tcb_status": "UpToDate",
+            "qe_tcb_status": "UpToDate",
+            "tdx_module_status": "UpToDate",
+            "evidence": "KubeTEE-AI/kubetee-website captures/registry-v7/source-captures/reax-1-5-20261216T111410Z/"
+          }
+        ]
+      }
+    }
+  ],
+  "chain": {
+    "algorithm": "sha256",
+    "content_hash": "5d169808982abc96544d69dfe979222b6b09cd3e06bc68df2da48cfd43f51843",
+    "previous_transition_hash": "abc34e6541a3a594e45df0a94752266cf1a0fc9cfb7387163d311f2dc9810b81",
+    "transition_hash": "f5ef9e61f43b42c9fffcdfbeb7a09e0470678162d3d65bc94e43359186745840",
+    "previous_version": 6
+  },
+  "signature": {
+    "alg": "ed25519",
+    "key_id": "kubetee-measurements-2026-11-25",
+    "canonicalization": "RFC8785-without-signature-member",
+    "sig": "bXg2ejz0lERG98PmWKpNk3jygOnuM-q2MRGltFFslL8sAsKg_MHR6TlmoN_SiR2Oax5XdouTSqI1aKopu6uqBg"
+  }
+}
