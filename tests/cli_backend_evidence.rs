@@ -83,11 +83,13 @@ fn the_header_as_served_passes_end_to_end_against_the_published_registry() {
     let registry = fixture("backend_evidence/registry_v7.json");
     let output = offline(&header_1(), NONCE_1, &registry, &[]);
     assert_eq!(stdout(&output), EXPECTED_PASS, "{}", stderr(&output));
-    assert_eq!(output.status.code(), Some(0));
+    // No check failed, and the verdict lists what was not proven: exit 3,
+    // never the 0 of a complete pass.
+    assert_eq!(output.status.code(), Some(3));
 
     // The floor a caller persisted from an earlier run.
     let output = offline(&header_1(), NONCE_1, &registry, &["--min-revision", "7"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(output.status.code(), Some(3), "{}", stdout(&output));
     assert!(stdout(&output).contains("revision 7 transition"));
     assert!(stdout(&output).contains("floor Some(7)"));
 }
@@ -115,9 +117,39 @@ fn the_decoded_object_and_the_whole_header_line_are_the_same_input() {
             "{label}: {}",
             stderr(&output)
         );
-        assert_eq!(output.status.code(), Some(0), "{label}");
+        assert_eq!(output.status.code(), Some(3), "{label}");
         std::fs::remove_file(path).ok();
     }
+}
+
+#[test]
+fn dropping_the_unsigned_gpu_block_gives_no_better_verdict_or_exit_code() {
+    let registry = fixture("backend_evidence/registry_v7.json");
+    let value = std::fs::read_to_string(header_1()).expect("header fixture");
+    let mut evidence =
+        kubetee_attestation_verifier::decode_backend_evidence(&value).expect("decodes");
+    evidence
+        .as_object_mut()
+        .expect("an object")
+        .remove("gpu")
+        .expect("the capture carries a gpu block");
+    let path = temp_file("no-gpu", &evidence.to_string());
+    let output = offline(&path, NONCE_1, &registry, &[]);
+    std::fs::remove_file(path).ok();
+
+    let report = stdout(&output);
+    let expected_verdict = EXPECTED_PASS.lines().last().expect("a verdict line");
+    assert_eq!(report.lines().last(), Some(expected_verdict), "{report}");
+    assert!(
+        report.contains(
+            "\nUNPROVEN gpu-evidence the evidence carries no gpu block: the block is not signed, \
+             so its absence does not show that this backend has no GPUs, and nothing about its \
+             GPUs was verified\n"
+        ),
+        "{report}"
+    );
+    assert!(!report.contains("SKIP gpu-evidence"), "{report}");
+    assert_eq!(output.status.code(), Some(3), "{report}");
 }
 
 #[test]
@@ -142,7 +174,7 @@ fn a_nonce_that_is_not_the_callers_fails() {
     let second = fixture("backend_evidence/kimi_20261217T104540Z.header.txt");
     assert_eq!(
         offline(&second, NONCE_2, &registry, &[]).status.code(),
-        Some(0)
+        Some(3)
     );
     assert_eq!(
         offline(&second, NONCE_1, &registry, &[]).status.code(),
@@ -221,14 +253,23 @@ fn the_callers_requirements_and_tcb_flags_apply() {
         "{report}"
     );
 
-    // Accepting one more TCB status changes nothing for an UpToDate platform.
+    // Accepting one more TCB status changes no check for an UpToDate
+    // platform, and the verdict line says that the caller accepts it.
     let output = offline(
         &header_1(),
         NONCE_1,
         &registry,
         &["--tdx-accept-tcb-status", "OutOfDate"],
     );
-    assert_eq!(stdout(&output), EXPECTED_PASS);
+    assert_eq!(
+        stdout(&output),
+        EXPECTED_PASS.replace(
+            "VERDICT PASS backend-evidence (not proven: ",
+            "VERDICT PASS backend-evidence (the caller also accepts Intel TCB status OutOfDate, \
+             this quote is UpToDate; not proven: "
+        )
+    );
+    assert_eq!(output.status.code(), Some(3));
 
     // Revoked cannot be accepted, and an unknown status is a usage error.
     for status in ["Revoked", "Fine"] {

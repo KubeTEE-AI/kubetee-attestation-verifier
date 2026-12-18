@@ -17,11 +17,17 @@
 //!
 //! Nothing is matched against the registry before the quote has verified, and
 //! there is no path without Intel collateral.
+//!
+//! The result is a [`BackendVerdict`]. It separates three outcomes: a check
+//! failed; no check failed and nothing was left open; no check failed and
+//! some property was not shown ([`BackendVerdict::not_proven`]) or the caller
+//! accepted a weaker Intel TCB status. Only the second is
+//! [`BackendVerdict::complete`].
 
 use crate::registry::{self, RegistryError};
-use crate::tdx_dcap::{self, IntelQuoteCollateral, TdxQuotePolicy, VerifiedTdxQuote};
+use crate::tdx_dcap::{self, IntelQuoteCollateral, TdxQuotePolicy, TdxTcbStatus, VerifiedTdxQuote};
 use crate::tdx_identity::{TdxIdentityMatch, match_tdx_machine_identity};
-use crate::{Verdict, authenticate_registry, tdx_quote_step};
+use crate::{authenticate_registry, tdx_quote_step};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use sha2::{Digest as _, Sha384};
@@ -34,6 +40,91 @@ pub const BACKEND_EVIDENCE_HEADER: &str = "X-KubeTEE-Backend-Evidence";
 pub const TDX_EVIDENCE_SCHEMA: &str = "kubetee.tdx-evidence/1";
 /// Largest header value [`decode_backend_evidence`] reads.
 pub const MAX_BACKEND_EVIDENCE_LEN: usize = 1 << 20;
+/// Process exit code of `verify-backend` when every check passed and nothing
+/// was left open.
+pub const EXIT_COMPLETE: i32 = 0;
+/// Exit code when a check failed.
+pub const EXIT_FAIL: i32 = 1;
+/// Exit code when no check failed, but the run left a property unproven or
+/// passed on an Intel TCB status the caller chose to accept. The verdict line
+/// says which. It is not 0, so a caller that tests for success alone does not
+/// take a partial result for a complete one.
+pub const EXIT_NOT_PROVEN: i32 = 3;
+
+/// The result of [`verify_backend_evidence`].
+#[derive(Debug, Clone)]
+pub struct BackendVerdict {
+    /// No check failed. This alone does not say that everything was shown:
+    /// see [`BackendVerdict::complete`].
+    pub pass: bool,
+    /// What the run did not prove, as named on the verdict line. Never empty
+    /// today: this verifier has no GPU verification path, so "GPU evidence"
+    /// is always listed.
+    pub not_proven: Vec<String>,
+    /// The Intel TCB status of the verified quote, when it is not `UpToDate`
+    /// and passed only because the caller's policy accepts it.
+    pub accepted_tcb_status: Option<String>,
+    pub lines: Vec<String>,
+}
+
+impl BackendVerdict {
+    pub fn report(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// No check failed, nothing was left unproven, and the platform's Intel
+    /// TCB status is `UpToDate`.
+    pub fn complete(&self) -> bool {
+        self.pass && self.not_proven.is_empty() && self.accepted_tcb_status.is_none()
+    }
+
+    /// The exit code `verify-backend` returns for this verdict.
+    pub fn exit_code(&self) -> i32 {
+        if !self.pass {
+            EXIT_FAIL
+        } else if self.complete() {
+            EXIT_COMPLETE
+        } else {
+            EXIT_NOT_PROVEN
+        }
+    }
+}
+
+/// The last line of a report. A pass that is not complete says why inside
+/// the parenthesis: first what the caller accepted, then what was not proven.
+fn verdict_line(
+    pass: bool,
+    quote_status: Option<TdxTcbStatus>,
+    also_accepted: &[TdxTcbStatus],
+    not_proven: &[String],
+) -> String {
+    if !pass {
+        return "VERDICT FAIL backend-evidence".to_string();
+    }
+    let mut notes = Vec::new();
+    match quote_status {
+        Some(status) if status != TdxTcbStatus::UpToDate => {
+            notes.push(format!("Intel TCB status {status} accepted by the caller"))
+        }
+        _ if !also_accepted.is_empty() => notes.push(format!(
+            "the caller also accepts Intel TCB status {}, this quote is UpToDate",
+            also_accepted
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        _ => {}
+    }
+    if !not_proven.is_empty() {
+        notes.push(format!("not proven: {}", not_proven.join(", ")));
+    }
+    if notes.is_empty() {
+        "VERDICT PASS backend-evidence".to_string()
+    } else {
+        format!("VERDICT PASS backend-evidence ({})", notes.join("; "))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BackendEvidenceError {
@@ -207,9 +298,14 @@ fn check_deployment_config(
 
 /// One line for the `gpu` block. Nothing in it is covered by the TDX quote
 /// and the per-GPU reports are not in the evidence, so it is never a PASS.
+/// The block is unsigned, so its absence shows nothing either: a relay can
+/// drop it. Present or absent, the caller keeps "GPU evidence" open.
 fn gpu_line(node: &serde_json::Value, nonce_hex: &str) -> String {
     let Some(gpu) = node.get("gpu").filter(|gpu| !gpu.is_null()) else {
-        return "SKIP gpu-evidence the evidence carries no gpu block".to_string();
+        return "UNPROVEN gpu-evidence the evidence carries no gpu block: the block is not signed, \
+                so its absence does not show that this backend has no GPUs, and nothing about \
+                its GPUs was verified"
+            .to_string();
     };
     if !gpu.is_object() {
         return "FAIL gpu-evidence: the gpu member is not an object".to_string();
@@ -238,7 +334,7 @@ fn gpu_line(node: &serde_json::Value, nonce_hex: &str) -> String {
 ///
 /// The verdict covers the backend evidence only. It says nothing about the
 /// gateway that relayed it: verify the gateway with [`crate::verify`].
-pub fn verify_backend_evidence(input: &BackendEvidenceInput<'_>) -> Verdict {
+pub fn verify_backend_evidence(input: &BackendEvidenceInput<'_>) -> BackendVerdict {
     let mut lines = Vec::new();
     let node = input.evidence;
     let now = input
@@ -247,6 +343,14 @@ pub fn verify_backend_evidence(input: &BackendEvidenceInput<'_>) -> Verdict {
         .unwrap_or_else(registry::now_iso_utc);
     // What a PASS leaves open, named again on the verdict line.
     let mut open: Vec<&str> = Vec::new();
+    // The statuses the caller accepts beyond UpToDate.
+    let also_accepted: Vec<TdxTcbStatus> = input
+        .policy
+        .accepted_tcb_statuses
+        .iter()
+        .copied()
+        .filter(|status| !matches!(status, TdxTcbStatus::UpToDate | TdxTcbStatus::Revoked))
+        .collect();
 
     match check_format(node) {
         Ok(()) => lines.push(format!(
@@ -399,7 +503,8 @@ pub fn verify_backend_evidence(input: &BackendEvidenceInput<'_>) -> Verdict {
         None => lines.push("SKIP backend-deployment-config tdx-quote-unverified".to_string()),
         Some(verified) => match check_deployment_config(node, verified) {
             Ok(DeploymentConfig::Bound) => lines.push(
-                "PASS backend-deployment-config sha384(vm_config.initdata_toml) is MRCONFIGID of the verified quote"
+                "PASS backend-deployment-config sha384(vm_config.initdata_toml) is MRCONFIGID of the verified quote; \
+                 the content of the document is not evaluated against a policy"
                     .to_string(),
             ),
             Ok(DeploymentConfig::Absent) => {
@@ -426,28 +531,92 @@ pub fn verify_backend_evidence(input: &BackendEvidenceInput<'_>) -> Verdict {
         },
     }
 
-    let gpu = gpu_line(node, input.nonce_hex);
-    if gpu.starts_with("UNVERIFIED") {
-        open.push("GPU evidence");
-    }
-    lines.push(gpu);
+    // GPU evidence is open whatever the block says, and when it is absent:
+    // this verifier has no GPU verification path, and the block is unsigned.
+    lines.push(gpu_line(node, input.nonce_hex));
+    open.push("GPU evidence");
 
     let pass = !lines.iter().any(|line| line.starts_with("FAIL"));
-    if !pass {
-        lines.push("VERDICT FAIL backend-evidence".to_string());
-    } else if open.is_empty() {
-        lines.push("VERDICT PASS backend-evidence".to_string());
-    } else {
-        lines.push(format!(
-            "VERDICT PASS backend-evidence (not proven: {})",
-            open.join(", ")
-        ));
+    let quote_status = quote.as_ref().map(|verified| verified.tcb_status);
+    let not_proven: Vec<String> = open.iter().map(ToString::to_string).collect();
+    lines.push(verdict_line(
+        pass,
+        quote_status,
+        &also_accepted,
+        &not_proven,
+    ));
+    BackendVerdict {
+        pass,
+        not_proven,
+        accepted_tcb_status: quote_status
+            .filter(|status| *status != TdxTcbStatus::UpToDate)
+            .map(|status| status.to_string()),
+        lines,
     }
-    Verdict { pass, lines }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_verdict_line_names_an_accepted_tcb_status_and_what_is_open() {
+        use super::{BackendVerdict, EXIT_COMPLETE, EXIT_FAIL, EXIT_NOT_PROVEN, verdict_line};
+        use crate::tdx_dcap::TdxTcbStatus::{OutOfDate, SWHardeningNeeded, UpToDate};
+        let open = vec!["machine identity".to_string(), "GPU evidence".to_string()];
+
+        assert_eq!(
+            verdict_line(false, Some(OutOfDate), &[OutOfDate], &open),
+            "VERDICT FAIL backend-evidence"
+        );
+        assert_eq!(
+            verdict_line(true, Some(UpToDate), &[], &[]),
+            "VERDICT PASS backend-evidence"
+        );
+        assert_eq!(
+            verdict_line(true, Some(UpToDate), &[], &open),
+            "VERDICT PASS backend-evidence (not proven: machine identity, GPU evidence)"
+        );
+        // The platform passed on a weaker status: the verdict says which.
+        assert_eq!(
+            verdict_line(
+                true,
+                Some(OutOfDate),
+                &[SWHardeningNeeded, OutOfDate],
+                &open
+            ),
+            "VERDICT PASS backend-evidence (Intel TCB status OutOfDate accepted by the caller; \
+             not proven: machine identity, GPU evidence)"
+        );
+        assert_eq!(
+            verdict_line(true, Some(OutOfDate), &[OutOfDate], &[]),
+            "VERDICT PASS backend-evidence (Intel TCB status OutOfDate accepted by the caller)"
+        );
+        // The caller widened the policy; this platform did not need it.
+        assert_eq!(
+            verdict_line(true, Some(UpToDate), &[SWHardeningNeeded, OutOfDate], &open),
+            "VERDICT PASS backend-evidence (the caller also accepts Intel TCB status \
+             SWHardeningNeeded, OutOfDate, this quote is UpToDate; not proven: machine identity, \
+             GPU evidence)"
+        );
+
+        let verdict = |pass, not_proven: &[String], accepted: Option<&str>| BackendVerdict {
+            pass,
+            not_proven: not_proven.to_vec(),
+            accepted_tcb_status: accepted.map(str::to_string),
+            lines: Vec::new(),
+        };
+        assert_eq!(verdict(true, &[], None).exit_code(), EXIT_COMPLETE);
+        assert!(verdict(true, &[], None).complete());
+        assert_eq!(verdict(true, &open, None).exit_code(), EXIT_NOT_PROVEN);
+        assert_eq!(
+            verdict(true, &[], Some("OutOfDate")).exit_code(),
+            EXIT_NOT_PROVEN
+        );
+        assert!(!verdict(true, &[], Some("OutOfDate")).complete());
+        assert_eq!(verdict(false, &[], None).exit_code(), EXIT_FAIL);
+        assert_eq!(verdict(false, &open, None).exit_code(), EXIT_FAIL);
+        assert_eq!((EXIT_COMPLETE, EXIT_FAIL, EXIT_NOT_PROVEN), (0, 1, 3));
+    }
+
     use super::*;
 
     #[test]

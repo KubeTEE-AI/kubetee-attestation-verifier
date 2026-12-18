@@ -163,6 +163,11 @@ enum Cmd {
     /// on the registers of the verified quote, and the machine identity.
     /// The verdict covers the backend evidence only; verify the gateway that
     /// relayed it with `verify`.
+    ///
+    /// Exit codes: 0 = every check passed and nothing was left open; 3 = no
+    /// check failed, but the verdict line names what was not proven or which
+    /// weaker Intel TCB status the caller accepted; 1 = a check failed; 2 =
+    /// usage or input error.
     VerifyBackend {
         /// File holding the `X-KubeTEE-Backend-Evidence` header value
         /// (base64url JSON, as served). The decoded JSON object and the whole
@@ -204,13 +209,16 @@ enum Cmd {
         save_tdx_collateral: Option<PathBuf>,
         /// Also accept this Intel TCB status for the TDX platform
         /// (repeatable; e.g. SWHardeningNeeded, OutOfDate). Default: only
-        /// UpToDate. Revoked is never accepted.
+        /// UpToDate. Revoked is never accepted. The verdict line names the
+        /// statuses accepted this way, and a platform that passes on one of
+        /// them exits 3, not 0.
         #[arg(long = "tdx-accept-tcb-status")]
         tdx_accept_tcb_status: Vec<String>,
         /// Fail unless the matched registry record pins the machine (a
         /// `machine_identity` whose allowlist holds the quote's PIID).
         /// Without this flag a record that pins no machine is reported as
-        /// UNPINNED and does not fail the verdict.
+        /// UNPINNED: no check fails, the verdict lists "machine identity" as
+        /// not proven and the exit code is 3.
         #[arg(long)]
         require_tdx_machine_identity: bool,
         /// Deterministic RFC 3339 verification time. Defaults to wall-clock UTC.
@@ -601,7 +609,7 @@ fn main() {
             };
             let verdict = kv::verify_backend_evidence(&input);
             println!("{}", verdict.report());
-            std::process::exit(if verdict.pass { 0 } else { 1 });
+            std::process::exit(verdict.exit_code());
         }
     }
 }

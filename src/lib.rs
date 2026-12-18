@@ -65,8 +65,9 @@ pub mod tdx_dcap;
 pub mod tdx_identity;
 
 pub use backend_evidence::{
-    BACKEND_EVIDENCE_HEADER, BackendEvidenceError, BackendEvidenceInput, IntelCollateralInput,
-    NONCE_HEADER, TDX_EVIDENCE_SCHEMA, decode_backend_evidence, verify_backend_evidence,
+    BACKEND_EVIDENCE_HEADER, BackendEvidenceError, BackendEvidenceInput, BackendVerdict,
+    EXIT_COMPLETE, EXIT_FAIL, EXIT_NOT_PROVEN, IntelCollateralInput, NONCE_HEADER,
+    TDX_EVIDENCE_SCHEMA, decode_backend_evidence, verify_backend_evidence,
 };
 pub use binding::{
     BindingError, KEY_ATTESTATION_TAG, POSSESSION_ALG, POSSESSION_INPUT, PURPOSE_V2,

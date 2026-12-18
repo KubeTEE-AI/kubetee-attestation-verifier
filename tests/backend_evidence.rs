@@ -87,7 +87,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn go(&self) -> kv::Verdict {
+    fn go(&self) -> kv::BackendVerdict {
         let verdict = kv::verify_backend_evidence(&kv::BackendEvidenceInput {
             evidence: self.evidence,
             nonce_hex: self.nonce,
@@ -117,11 +117,35 @@ impl<'a> Run<'a> {
             "{}",
             verdict.report()
         );
+        // A pass names every open item on the verdict line, and only the bare
+        // verdict line is a complete one.
+        if verdict.pass {
+            assert!(
+                last.ends_with(&format!("not proven: {})", verdict.not_proven.join(", "))),
+                "{}",
+                verdict.report()
+            );
+        }
+        // The bare verdict line is only ever a complete pass.
+        if last == "VERDICT PASS backend-evidence" {
+            assert!(verdict.complete(), "{}", verdict.report());
+        }
+        assert_eq!(
+            verdict.exit_code(),
+            match (verdict.pass, verdict.complete()) {
+                (false, _) => 1,
+                (true, true) => 0,
+                (true, false) => 3,
+            }
+        );
+        // GPU evidence is never shown by this verifier.
+        assert!(verdict.not_proven.iter().any(|open| open == "GPU evidence"));
+        assert!(!verdict.complete());
         verdict
     }
 }
 
-fn line<'a>(verdict: &'a kv::Verdict, name: &str) -> &'a str {
+fn line<'a>(verdict: &'a kv::BackendVerdict, name: &str) -> &'a str {
     let found: Vec<&String> = verdict
         .lines
         .iter()
@@ -135,7 +159,7 @@ fn line<'a>(verdict: &'a kv::Verdict, name: &str) -> &'a str {
     found[0]
 }
 
-fn failures(verdict: &kv::Verdict) -> Vec<&str> {
+fn failures(verdict: &kv::BackendVerdict) -> Vec<&str> {
     verdict
         .lines
         .iter()
@@ -145,7 +169,7 @@ fn failures(verdict: &kv::Verdict) -> Vec<&str> {
 }
 
 /// The run failed, on exactly this check, with this reason.
-fn assert_only_failure(verdict: &kv::Verdict, name: &str, reason: &str) {
+fn assert_only_failure(verdict: &kv::BackendVerdict, name: &str, reason: &str) {
     assert!(!verdict.pass, "{}", verdict.report());
     let failed = failures(verdict);
     assert_eq!(failed.len(), 1, "{}", verdict.report());
@@ -798,7 +822,8 @@ fn an_initdata_document_in_the_evidence_must_hash_to_mrconfigid() {
     assert!(verdict.pass, "{}", verdict.report());
     assert_eq!(
         line(&verdict, "backend-deployment-config"),
-        "PASS backend-deployment-config sha384(vm_config.initdata_toml) is MRCONFIGID of the verified quote"
+        "PASS backend-deployment-config sha384(vm_config.initdata_toml) is MRCONFIGID of the verified quote; \
+         the content of the document is not evaluated against a policy"
     );
     assert_eq!(
         verdict.lines.last().unwrap(),
@@ -853,18 +878,54 @@ fn the_gpu_block_is_never_a_pass() {
     let registry = json_of(REGISTRY_V7);
     let genuine = decode(HEADER_1);
 
-    let mut evidence = genuine.clone();
-    evidence.as_object_mut().unwrap().remove("gpu");
-    let verdict = Run::live(&evidence, NONCE_1, &registry).go();
-    assert!(verdict.pass);
-    assert_eq!(
-        line(&verdict, "gpu-evidence"),
-        "SKIP gpu-evidence the evidence carries no gpu block"
-    );
-    assert_eq!(
-        verdict.lines.last().unwrap(),
-        "VERDICT PASS backend-evidence (not proven: machine identity, deployment config)"
-    );
+    // The block is unsigned: dropping it from the header must not make the
+    // verdict read better than the genuine one.
+    let genuine_verdict = Run::live(&genuine, NONCE_1, &registry).go();
+    for absent in [None, Some(Value::Null)] {
+        let mut evidence = genuine.clone();
+        match absent {
+            None => evidence.as_object_mut().unwrap().remove("gpu"),
+            Some(null) => evidence.as_object_mut().unwrap().insert("gpu".into(), null),
+        };
+        let verdict = Run::live(&evidence, NONCE_1, &registry).go();
+        assert!(verdict.pass);
+        assert_eq!(
+            line(&verdict, "gpu-evidence"),
+            "UNPROVEN gpu-evidence the evidence carries no gpu block: the block is not signed, \
+             so its absence does not show that this backend has no GPUs, and nothing about \
+             its GPUs was verified"
+        );
+        assert_eq!(
+            verdict.lines.last().unwrap(),
+            "VERDICT PASS backend-evidence (not proven: machine identity, deployment config, GPU evidence)"
+        );
+        assert_eq!(verdict.lines.last(), genuine_verdict.lines.last());
+        assert_eq!(verdict.not_proven, genuine_verdict.not_proven);
+        assert_eq!(verdict.exit_code(), 3);
+        assert!(!verdict.report().contains("SKIP gpu-evidence"));
+    }
+
+    // With the machine pinned and the InitData document present, GPU evidence
+    // is still open, with the block and without it: no bare PASS.
+    let pinned = registry_with(tdx::measurements(&A1), Some(identity(&[A1.piid], &[])));
+    for drop_gpu in [false, true] {
+        let mut evidence = A2.envelope();
+        evidence["vm_config"] = json!({"initdata_toml": tdx::INITDATA});
+        if drop_gpu {
+            evidence.as_object_mut().unwrap().remove("gpu");
+        }
+        let verdict = Run::capture(&evidence, A2.nonce, &pinned).go();
+        assert!(verdict.pass, "{}", verdict.report());
+        assert!(line(&verdict, "tdx-machine-identity").starts_with("PASS "));
+        assert!(line(&verdict, "backend-deployment-config").starts_with("PASS "));
+        assert_eq!(
+            verdict.lines.last().unwrap(),
+            "VERDICT PASS backend-evidence (not proven: GPU evidence)"
+        );
+        assert_eq!(verdict.not_proven, ["GPU evidence"]);
+        assert!(!verdict.complete());
+        assert_eq!(verdict.exit_code(), 3);
+    }
 
     let mut evidence = genuine.clone();
     evidence["gpu"]["nonce_echoed"] = json!(NONCE_2);
@@ -980,4 +1041,41 @@ fn unsigned_members_must_agree_with_the_quote() {
         "FAIL backend-evidence-format: the evidence is not a JSON object"
     );
     assert!(!verdict.pass);
+}
+
+#[test]
+fn a_widened_tcb_policy_is_named_on_the_verdict_line() {
+    use kv::tdx_dcap::TdxTcbStatus;
+    let registry = json_of(REGISTRY_V7);
+    let evidence = decode(HEADER_1);
+
+    // The default policy: nothing about TCB statuses on the verdict line.
+    let verdict = Run::live(&evidence, NONCE_1, &registry).go();
+    assert!(!verdict.lines.last().unwrap().contains("TCB"));
+    assert_eq!(verdict.accepted_tcb_status, None);
+
+    // The caller also accepts weaker statuses. This platform is UpToDate, so
+    // nothing weaker was accepted, and the verdict still says what the policy was.
+    let mut run = Run::live(&evidence, NONCE_1, &registry);
+    run.policy.accepted_tcb_statuses = vec![
+        TdxTcbStatus::UpToDate,
+        TdxTcbStatus::SWHardeningNeeded,
+        TdxTcbStatus::OutOfDate,
+    ];
+    let verdict = run.go();
+    assert!(verdict.pass, "{}", verdict.report());
+    assert!(line(&verdict, "tdx-quote").contains("tcb_status=UpToDate"));
+    assert_eq!(
+        verdict.lines.last().unwrap(),
+        "VERDICT PASS backend-evidence (the caller also accepts Intel TCB status \
+         SWHardeningNeeded, OutOfDate, this quote is UpToDate; not proven: machine identity, \
+         deployment config, GPU evidence)"
+    );
+    assert_eq!(verdict.accepted_tcb_status, None);
+    // Every other line is the same as under the default policy.
+    let default = Run::live(&evidence, NONCE_1, &registry).go();
+    assert_eq!(
+        verdict.lines[..verdict.lines.len() - 1],
+        default.lines[..default.lines.len() - 1]
+    );
 }
