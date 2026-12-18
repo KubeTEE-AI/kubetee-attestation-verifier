@@ -1,9 +1,19 @@
 # kubetee-attestation-verifier
 
-Independent, **fail-closed** AMD SEV-SNP verifier for the KubeTEE TEE
-attestation envelope (`kubetee.attestation.v1`). A third party — Chutes, SayGM,
-gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidence
-**without trusting any KubeTEE-owned endpoint**.
+Independent, **fail-closed** verifier for KubeTEE TEE attestation. A third
+party — Chutes, SayGM, gm-miner, an auditor — can run this to confirm a KubeTEE
+gateway's TEE evidence **without trusting any KubeTEE-owned endpoint**. It has
+two commands, for the two things a client can check:
+
+* `verify` checks the **gateway**: the AMD SEV-SNP attestation envelope served
+  at `GET /v1/attestation` (binding label `kubetee.attestation.v2`), against
+  AMD's root of trust and the signed reference.
+* `verify-backend` checks the **backend that served a request**: the Intel TDX
+  evidence the gateway returns in the `X-KubeTEE-Backend-Evidence` response
+  header, against Intel's root of trust and the signed registry.
+
+Each command prints its own verdict, and neither covers the other: a full check
+of a request runs both.
 
 ## What it proves
 
@@ -11,8 +21,8 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 |---|-------|-------------------|-----------|
 | 1 | **AMD chain** ARK→ASK→VCEK, or ARK→ASVK→VLEK when the caller accepts VLEK | the report's `KEY_INFO.SIGNING_KEY` names the key; `cert_chain` (or AMD KDS for a VCEK); the CNs match that key type and product, all three certificates are within their validity period, and the leaf's TCB extensions (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`, and `fmcSPL` when present) equal the report's `reported_tcb`; a VCEK's `hwID` must be the report's `chip_id`, a VLEK must carry a `csp_id` and no `hwID` | AMD root key (built into `sev`) |
 | 2 | **Report signature** | SNP report ECDSA P-384/SHA-384 over `to_bytes()[..0x2a0]` | the VCEK from (1) |
-| 3 | **Request binding** | `report_data == sha256(jcs(statement)) ‖ 32 zeros` | the envelope's nonce (the caller compares it with its own, see Usage) + served keyset digest |
-| 4 | **Reference measurement** | `measurement` / `host_data` equal exactly one signed `release_measurements` entry of `tee-measurements.json` (SNP; `report_version` too) or registers match ANY active record in `tee-measurements-registry.json` (TDX) | the signed `.well-known` docs (Ed25519) |
+| 3 | **Request binding** (`kubetee.attestation.v2`) | `report_data == SHA-384(tag ‖ framed(pkix_pubkey) ‖ framed(nonce) ‖ framed(context)) ‖ 16 zeros`, where the tag is `kubetee.attestation.v2/ReportDataForKeyWithContext`, each framed part is preceded by its 8-byte big-endian length, the key is the per-boot key generated in the guest and the context is `llm.kubetee.ai/tls-possession/<keyset digest>`; the served statement must be the JCS form of exactly those values and the keyset digest must be `sha256(jcs(keyset))`. Any other label, the retired v1 form (`sha256(statement) ‖ 32 zeros`) included, fails | the envelope's nonce (the caller compares it with its own, see Usage) + served keyset digest |
+| 4 | **Reference measurement** | `measurement` / `host_data` equal exactly one signed `release_measurements` entry of `tee-measurements.json` (SNP; `report_version` too) or registers match ANY active record in `tee-measurements-registry.json` (TDX; `verify-backend` reads `mrtd`, `rtmr0`-`rtmr3` and `mrconfigid` from the quote that passed (14), never from a JSON member) | the signed `.well-known` docs (Ed25519) |
 | 5 | **Key possession** | TLS leaf SPKI SHA-256 == `spki_sha256` in the quote-bound keyset, and a `key_possession` ECDSA P-256 signature over the quote-bound `report_data` by the per-boot key the v2 statement commits | the hardware quote |
 | 6 | **Machine identity (CHIP_ID)** | SNP report `chip_id` matches an `active` entry in the signed `attestation.machine_identity` allowlist (`kubetee.snp-instance-identities/1`) | the signed `.well-known` docs (Ed25519) |
 | 8 | **Guest policy** | the report's `policy` equals the signed `snp.policy.guest_policy`, whose descriptive fields must agree with its bits; the debug (bit 19) and migration-agent (bit 18) bits must be clear even without a reference | the signed `.well-known` docs (Ed25519) + the AMD report signature |
@@ -20,11 +30,17 @@ gm-miner, an auditor — can run this to confirm a KubeTEE gateway's TEE evidenc
 | 10 | **TCB minimum** | each SPL of each AMD-signed TCB version in the report (`reported_tcb`, `committed_tcb`, `launch_tcb`, `current_tcb`) is at least the signed `snp.tcb` minimum, component by component (a report carrying an `fmc` SPL in any of them fails closed: the reference format has no `fmc` minimum) | the signed `.well-known` docs (Ed25519) + the VCEK binding in (1) |
 | 11 | **Reference anti-rollback** | the signed reference's `schema` is `kubetee.tee-measurements/2`, `status` is `active`, `not_before` is not after the verification time, and `version` is at least `--min-reference-version` | the signed `.well-known` docs (Ed25519) |
 | 12 | **Registry signature + anti-rollback** | every supplied registry revision verifies under the pinned key, on the SNP path too, before its chain and `--min-revision` floor are reported as verified | the signed `.well-known` docs (Ed25519) |
-| 14 | **TDX quote (Intel DCAP)** | the relayed backend's raw `quote`, with Intel collateral (`--tdx-collateral` or Intel PCS): PCK chain, both CRLs, QE report and attestation-key binding, quote signature, TCB info and QE identity signatures and validity, TCB status, TD attributes (DEBUG fails) | the Intel SGX Root CA built into the verifier (sha256 `44a0196b…74d3`) |
-| 15 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce`, the statement's `purpose` is `kubetee.attestation.v1` and it commits the keyset digest, the digests in the event log replay to RTMR0-3, and the relayed register and digest fields equal the quote's | the quote from (14) |
-| 16 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (14) matches an `active`, unrevoked entry of the selected registry record's `machine_identity` | the signed registry (Ed25519) + the quote from (14) |
+| 14 | **TDX quote (Intel DCAP)** | the backend's raw `quote`, with Intel collateral (`--tdx-collateral` or Intel PCS; `verify-backend` always runs this check and fails without collateral): PCK chain, both CRLs, QE report and attestation-key binding, quote signature, TCB info and QE identity signatures and validity, TCB status, TD attributes (DEBUG fails) | the Intel SGX Root CA built into the verifier (sha256 `44a0196b…74d3`) |
+| 15 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce` (for `verify-backend`, the nonce the caller sent in `X-KubeTEE-Nonce`), the backend statement's `purpose` is `kubetee.attestation.v1` and it commits the keyset digest, the digests in the event log replay to RTMR0-3, and every member that repeats a signed value (relayed registers, `digest`, and in `verify-backend` also `report_data` and `epoch`) equals the quote's or the statement's | the quote from (14) |
+| 16 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (14) matches an `active`, unrevoked entry of the selected registry record's `machine_identity`; a record without one is reported as `UNPINNED` (a FAIL with `verify-backend --require-tdx-machine-identity`) | the signed registry (Ed25519) + the quote from (14) |
+| 17 | **Backend deployment config** (`verify-backend`) | when the backend evidence carries `vm_config.initdata_toml`, its SHA-384 is `MRCONFIGID` of the quote from (14), and that is all: the content of the document is not evaluated against a policy; when it carries none, the line is `UNPROVEN backend-deployment-config` and names the `MRCONFIGID` that (4) matched | the quote from (14) |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 | 13 | **AMD revocation** | AMD's product CRL (from KDS, or `--amd-crl`) is signed by the pinned ARK, current (`thisUpdate ≤ now < nextUpdate`) and lists neither the ARK nor the intermediate (ASK or ASVK); a missing, stale or unauthenticated CRL is a FAIL | AMD root key (built into `sev`) |
+
+Rows 1 to 13 are `verify` (the gateway envelope). Rows 14 to 17, with the
+registry part of rows 4 and 12, are `verify-backend`; `verify` also runs 14 to
+16 on an envelope that relays a backend node (see
+[The relayed-node form](#the-relayed-node-form-in-verify)).
 
 Every check **fails closed**: a mismatch, a malformed field, or an absent
 expected value is a FAIL, never a pass. TLS key custody is checked whenever
@@ -82,7 +98,7 @@ curl -sS https://kubetee.ai/.well-known/tee-measurements-registry.json > registr
 curl -sS https://kubetee.ai/.well-known/tee-measurements-signing-key-2026.json > signing_key.json
 
 # 3. Verify — self-contained: the evidence's own cert_chain (VCEK→ASK→ARK)
-#    is the chain of trust. No AMD KDS needed (gateway 1.110.2-kubetee.6+).
+#    is the chain of trust. No AMD KDS needed for the chain.
 kubetee-attestation-verifier verify \
   --evidence evidence.json --kds=false \
   --reference reference.json \
@@ -92,8 +108,8 @@ kubetee-attestation-verifier verify \
 ```
 
 `--kds=false` verifies **self-contained**: the chain + report signature come
-from the evidence's own `cert_chain` (which the gateway `1.110.2-kubetee.6`
-delivers as `[VCEK, ASK, ARK]`). This is the path a third party should prefer:
+from the evidence's own `cert_chain` (which the gateway delivers as
+`[VCEK, ASK, ARK]`). This is the path a third party should prefer:
 it trusts only AMD's root of trust (built into `sev`) and the evidence bytes.
 AMD's CRL is still needed (see [AMD revocation](#amd-revocation-crl)): it is
 fetched from AMD KDS unless `--amd-crl FILE` supplies it, so a fully offline
@@ -105,8 +121,27 @@ kubetee-attestation-verifier verify --evidence evidence.json --kds=false \
   --amd-crl genoa.crl --reference reference.json ...
 ```
 
-Exit code `0` = all checks PASS; `1` = at least one FAIL (each line prefixed
-`PASS ` / `FAIL ` / `SKIP `); `2` = usage / IO error.
+Exit code `0` = no check failed; `1` = at least one FAIL; `2` = usage / IO
+error. `verify-backend` separates a complete pass from a partial one: `0` =
+no check failed and nothing was left open, `3` = no check failed and the
+verdict line names what was not proven (see
+[its exit codes](#exit-codes-of-verify-backend)). Each line starts with one of
+these words:
+
+| Prefix | Meaning | Verdict |
+|---|---|---|
+| `PASS` | the check ran and holds | |
+| `FAIL` | the check ran and does not hold, or a required input is missing | fails |
+| `SKIP` | the check did not run, and the line says why: its optional input is absent, or a check it depends on failed (that check has its own FAIL line) | unchanged |
+| `UNPINNED` | measurements matched, and the signed document pins no machine | unchanged; in `verify-backend` listed as not proven, exit code `3` |
+| `UNPROVEN` | the evidence does not carry what the check needs, so the property is not shown | unchanged; in `verify-backend` listed as not proven, exit code `3` |
+| `UNVERIFIED` | data is present that this verifier does not verify | unchanged; in `verify-backend` listed as not proven, exit code `3` |
+| `UNAVAILABLE` | the platform has no value to compare (a Processor CA PCK has no PIID) | unchanged; in `verify-backend` listed as not proven, exit code `3` |
+
+Only `PASS` says that something was verified. The last line is `VERDICT PASS`
+or `VERDICT FAIL`; `verify-backend` adds `backend-evidence` and, on a pass,
+lists what the run did not prove and any weaker Intel TCB status the caller
+accepts.
 
 Reference signature policy: **omitting `--signing-key` fails closed** — the
 reference's Ed25519 signature is verified against the built-in pinned key
@@ -133,10 +168,22 @@ kubetee-attestation-verifier verify \
   --reference reference.json
 ```
 
-`--registry registry.json` matches a **relayed TDX backend**'s registers
-(`evidence.tdx`) against `tee-measurements-registry.json`. On a pure SNP
-gateway envelope (no TDX relay) that check is **skipped** — the SNP
-`reference-measurement` check is the applicable one there.
+### The relayed-node form in `verify`
+
+The gateway's `/v1/attestation` envelope is a pure SNP envelope: it carries no
+backend node, and the backend's evidence comes back with each request instead
+(see [Verify the backend that served a request](#verify-the-backend-that-served-a-request)).
+`verify` still accepts an envelope that relays a TDX backend node at
+`evidence.tdx` or `evidence.backend`:
+
+`--registry registry.json` matches that node's registers against
+`tee-measurements-registry.json`. On a pure SNP gateway envelope (no TDX
+relay) that check is **skipped** — the SNP `reference-measurement` check is
+the applicable one there. In this form the registers are the node's JSON
+members; they are compared with the quote only when Intel collateral is
+present (check 15), which is the case whenever the selected record carries
+`machine_identity` or `--tdx-collateral` is given. For a backend check that
+always verifies the quote first, use `verify-backend`.
 
 When the selected registry record carries `machine_identity`, the verifier
 needs Intel collateral for the relayed quote and gets it in one of two ways.
@@ -224,6 +271,265 @@ Diagnostics — see the KDS query + the 672-byte signed body:
 ```bash
 kubetee-attestation-verifier inspect evidence.json
 ```
+
+## Verify the backend that served a request
+
+A request that carries the header `X-KubeTEE-Nonce: <64 hex characters>` gets
+the serving TDX backend's fresh evidence back in the response header
+`X-KubeTEE-Backend-Evidence`: base64url of a JSON object (schema
+`kubetee.tdx-evidence/1`) with the raw TDX quote, the event log, the statement
+the quote commits and the keyset. The backend mints the quote for that nonce:
+its report data is `SHA-256(statement)` followed by the 32 nonce bytes.
+
+```bash
+# 1. On ONE connection: fetch the gateway's attestation, send your request
+#    with a fresh nonce, and keep that connection's TLS leaf. The leaf is what
+#    ties the two: step 3 shows that its key is the one in the gateway's
+#    hardware quote, so the response and its backend evidence header came
+#    over a connection that ends inside the attested gateway.
+#    Any inference request works; this one is a short chat completion.
+#    KUBETEE_API_KEY is your key, MODEL a model a KubeTEE TDX backend serves.
+python3 - <<'PY'
+import http.client, json, os, secrets, ssl
+gateway_nonce = secrets.token_hex(32)
+backend_nonce = secrets.token_hex(32)
+ctx = ssl.create_default_context()
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+conn = http.client.HTTPSConnection("llm.kubetee.ai", context=ctx, timeout=120)
+
+conn.request("GET", "/v1/attestation?nonce=" + gateway_nonce)
+resp = conn.getresponse()
+envelope = resp.read()
+assert resp.status == 200, resp.status
+assert json.loads(envelope)["nonce"] == gateway_nonce, "evidence nonce is not ours"
+sock = conn.sock
+assert sock is not None, "the gateway closed the connection; run again"
+leaf = sock.getpeercert(binary_form=True)
+
+conn.request(
+    "POST", "/v1/chat/completions",
+    body=json.dumps({"model": os.environ["MODEL"], "max_tokens": 8,
+                     "messages": [{"role": "user", "content": "Reply with: ok"}]}),
+    headers={"authorization": "Bearer " + os.environ["KUBETEE_API_KEY"],
+             "content-type": "application/json", "x-kubetee-nonce": backend_nonce})
+# http.client reconnects silently when the connection was closed. A request on
+# a second connection can reach another gateway replica, with another TLS key.
+assert conn.sock is sock, "the request left on another connection; run again"
+resp = conn.getresponse()
+resp.read()
+evidence = resp.getheader("x-kubetee-backend-evidence")
+conn.close()
+assert resp.status == 200, resp.status
+assert evidence, "the response carries no backend evidence"
+open("evidence.json", "wb").write(envelope)
+open("tls_leaf.der", "wb").write(leaf)
+open("backend_evidence.txt", "w").write(evidence)
+open("backend_nonce.txt", "w").write(backend_nonce)  # the nonce YOU sent
+PY
+
+# 2. Fetch the signed reference (gateway) and the signed registry (backend).
+#    Both signatures are checked against the key built into the verifier, or
+#    the one you pass with --signing-key.
+curl -sS https://kubetee.ai/.well-known/tee-measurements.json > reference.json
+curl -sS https://kubetee.ai/.well-known/tee-measurements-registry.json > registry.json
+
+# 3. Verify the gateway, with the leaf of the connection your request used.
+#    `PASS key-possession` and `PASS tls-key-custody` are the lines that bind
+#    that leaf to the gateway's quote; without --tls-leaf they do not run.
+kubetee-attestation-verifier verify \
+  --evidence evidence.json --kds=false \
+  --reference reference.json \
+  --tls-leaf tls_leaf.der \
+  --tls-domain llm.kubetee.ai
+
+# 4. Verify the backend evidence that came back on that connection. Intel
+#    collateral is fetched from Intel PCS (TLS 1.3).
+kubetee-attestation-verifier verify-backend \
+  --backend-evidence backend_evidence.txt \
+  --nonce "$(cat backend_nonce.txt)" \
+  --registry registry.json
+```
+
+Run both. Step 3 must end in `VERDICT PASS` (exit code `0`); step 4 in
+`VERDICT PASS backend-evidence …` (exit code `0` or `3`, see below). Step 4
+alone says that *some* genuine TDX backend with registered measurements minted
+a quote for your nonce. It does not say who handed you the header. Step 3 on
+the same connection adds that the party you sent the request to, and that
+returned the header, holds the TLS key of an attested KubeTEE gateway. What
+neither run checks is the link between the two: that the gateway relays the
+evidence of the backend it sent *this* request to is behaviour of the measured
+gateway code.
+
+`--backend-evidence` takes a file with the header value as served; the decoded
+JSON object and the whole header line (`X-KubeTEE-Backend-Evidence: …`) are
+read the same way. `--nonce` must come from your own request. The response
+echoes a nonce in several places; a verifier that took it from there would
+accept a quote minted for anyone.
+
+What the command does, in this order, each step fail-closed:
+
+1. **Format.** The object's `schema` is `kubetee.tdx-evidence/1` and its `tee`
+   is `tdx`.
+2. **Registry signature and anti-rollback** (check 12), before any record is
+   read. There is no unsigned mode.
+3. **The quote** (check 14) against Intel collateral. This always runs. With
+   no collateral (`--intel-pcs=false` and no file, or a failed fetch) the line
+   is `FAIL tdx-quote: no Intel collateral: …` and nothing after it reads the
+   quote.
+4. **The binding** (check 15) to the nonce you passed.
+5. **The registry match** (check 4) on `mrtd`, `rtmr0`-`rtmr3` and
+   `mrconfigid` as they stand in the verified quote. The evidence as served
+   carries no register as JSON; if a relay added some, they must equal the
+   quote's (check 15) and they are still not what is matched.
+6. **Machine identity** (check 16), when the matched record pins one.
+7. **Deployment config** (check 17) and one line for the `gpu` block.
+
+A run on 2026-12-17 against `llm.kubetee.ai` (the capture is the test vector
+`tests/fixtures/backend_evidence/kimi_20261217T104414Z.header.txt`, the
+registry is revision 7), exit code `3`:
+
+```text
+PASS backend-evidence-format schema kubetee.tdx-evidence/1 tee tdx
+PASS registry-signature ed25519
+PASS registry-anti-rollback chain-links revision 7 transition f5ef9e61f43b42c9fffcdfbeb7a09e0470678162d3d65bc94e43359186745840 floor None
+PASS tdx-quote intel-dcap pinned-root+crls+pck-chain+qe-report+quote-signature+tcb-info+qe-identity tcb_status=UpToDate advisories=- fmspc=00a06d080000 td_attributes=0000001000000000 (no DEBUG) trailing_zero_bytes=307
+PASS tdx-evidence-binding report_data = SHA-256(statement)||nonce for the caller's nonce; statement purpose; keyset_digest; event log digests replay to RTMR0-3; the digest, report_data and epoch members equal the quote and its statement; statement issued_at=2026-12-17T10:44:14Z
+PASS registry-match record kimi-k3.1-pro-mtls-evidence-freshgpu-3117f580-20261127-initdata-ed5d68f2 (mrtd, rtmr0-3 and mrconfigid read from the verified quote)
+UNPINNED tdx-machine-identity the machine is not pinned: the matched record lists no machine_identity, so any genuine Intel TDX platform that launches these measurements passes (platform_instance_id of this quote, not checked: a41586c446ffbdf5b41e1b8781292405)
+UNPROVEN backend-deployment-config the evidence carries no vm_config.initdata_toml: MRCONFIGID of the verified quote is ed5d68f2999a99e0df9a1537c756feab06bd6ba613e771668d6bc6f88f5c963354979cee3acd0616c8d7540a58cc5399 (it equals the mrconfigid of the matched signed record), but the InitData document it is the SHA-384 of was not presented, so its content was not checked
+UNVERIFIED gpu-evidence present and not verified: count=8 arch=BLACKWELL evidence_digest=sha256:0cb00cf346aeac13044385de551e3f063e2c3d233ea53442aff2437973985eb2; the per-GPU reports are not in the evidence and the TDX quote does not cover this block
+VERDICT PASS backend-evidence (not proven: machine identity, deployment config, GPU evidence)
+```
+
+How to read the lines that are not `PASS`:
+
+* **`UNPINNED tdx-machine-identity`.** The quote was verified to Intel's root
+  and its registers match a signed record, but that record lists no
+  `machine_identity`. The run therefore shows *what* was launched, on a
+  genuine Intel TDX platform at an accepted TCB level, and not *which*
+  machine: any such platform that launches the same measurements passes. The
+  line prints the PIID Intel certified for this quote so that you can compare
+  it yourself. `--require-tdx-machine-identity` turns this line into a FAIL;
+  with the registry published today (revision 7 carries no `machine_identity`
+  in any record) that flag fails every run. When a record does pin machines
+  the line is `PASS tdx-machine-identity platform_instance_id allowlisted …`,
+  or a FAIL for an unlisted or revoked PIID.
+* **`UNPROVEN backend-deployment-config`.** `MRCONFIGID` is the SHA-384 of the
+  InitData document the guest was launched with (its policy and its
+  attestation-agent configuration). The registry match has compared that
+  digest with the signed record. The document itself is not in the evidence,
+  so this run cannot hash it and nothing here has read its content. When the
+  evidence carries `vm_config.initdata_toml`, the check runs:
+  `PASS backend-deployment-config sha384(vm_config.initdata_toml) is
+  MRCONFIGID of the verified quote; the content of the document is not
+  evaluated against a policy`, or a FAIL when it is not, and a FAIL for a
+  `vm_config` without the document. That PASS says the document you were
+  shown is the one the guest was launched with. It does not say the document
+  is a good one: this verifier reads none of its settings, so "deployment
+  config" then leaves the not-proven list while the judgement of the content
+  stays with you.
+* **`UNVERIFIED gpu-evidence`.** The `gpu` block is a summary (count,
+  architecture, a digest of the GPU evidence, the nonce it echoes). The
+  per-GPU attestation reports are not in the header, and the statement the TDX
+  quote commits does not name the block, so there is nothing here to verify it
+  against. It is reported and never counted as a pass. A `nonce_echoed` that
+  is not your nonce is a FAIL.
+* **`UNPROVEN gpu-evidence`.** The evidence carries no `gpu` block. Because
+  the block is not signed, anyone who relays the header can drop it, so its
+  absence does not show that the backend has no GPUs. The line reads
+  `UNPROVEN gpu-evidence the evidence carries no gpu block: …`, and "GPU
+  evidence" stays on the verdict line exactly as it does with the block
+  present: removing the block never makes the verdict read better.
+* **`VERDICT PASS backend-evidence (not proven: …)`.** No check failed. The
+  parenthesis repeats what the run left open, so that the verdict line cannot
+  be read as more than it is. "GPU evidence" is always in it: this verifier
+  has no GPU verification path, so the bare line `VERDICT PASS
+  backend-evidence` is not reachable today, whatever the evidence carries.
+* **`VERDICT PASS backend-evidence (Intel TCB status … accepted by the
+  caller; …)`.** You passed `--tdx-accept-tcb-status`, and the platform's
+  status is the weaker one named: it passed only because of your flag. When
+  the platform is `UpToDate` anyway, the parenthesis says `the caller also
+  accepts Intel TCB status …, this quote is UpToDate`, so a report always
+  shows that it was produced under a widened policy.
+
+### Exit codes of `verify-backend`
+
+| Code | Meaning |
+|---|---|
+| `0` | no check failed, nothing was left open, and the platform's Intel TCB status is `UpToDate`: the verdict line has no "not proven" list. Not reachable today, because GPU evidence is always open |
+| `3` | no check failed, and the verdict line names what was not proven, or the weaker Intel TCB status the platform passed on |
+| `1` | at least one FAIL |
+| `2` | usage or input error; no verdict is printed |
+
+A partial pass is its own exit code and not `0`, so a script that tests only
+for success (`verify-backend … && deploy`) does not take a run with open items
+for a complete one. A caller that accepts the open items tests for `3` and
+reads the verdict line to see which they are:
+
+```bash
+kubetee-attestation-verifier verify-backend … > report.txt; code=$?
+[ "$code" -eq 0 ] || { [ "$code" -eq 3 ] && tail -n 1 report.txt | grep -qxF \
+  'VERDICT PASS backend-evidence (not proven: machine identity, deployment config, GPU evidence)'; }
+```
+
+There is no flag that turns a partial pass into exit code `0`.
+`--require-tdx-machine-identity` goes the other way for one item: it turns the
+unpinned machine into a FAIL. Library callers read the same from
+`BackendVerdict`: `pass`, `not_proven`, `accepted_tcb_status`, `complete()`
+and `exit_code()`.
+
+Flags:
+
+* `--tdx-collateral FILE` reads the Intel collateral from a file instead of
+  Intel PCS; `--save-tdx-collateral FILE` on an online run writes that file,
+  good until Intel's `nextUpdate` (about 30 days). `--intel-pcs=false` makes
+  no request, so it needs the file.
+* `--tdx-accept-tcb-status STATUS` (repeatable) accepts one more Intel TCB
+  status. The default accepts `UpToDate` only; `Revoked` cannot be accepted.
+  The verdict line names every status accepted this way, and a platform that
+  passes on one of them exits `3`.
+* `--require-tdx-machine-identity` fails unless the matched record pins the
+  machine.
+* `--registry-revision FILE` (repeatable) and `--min-revision N` are the
+  registry history and floor, as for `verify`. Persist the revision from
+  `PASS registry-anti-rollback … revision N` and pass it back: an older signed
+  registry served again then fails.
+* `--signing-key KEY` pins another measurements key than the built-in one.
+* `--now-iso TIME` fixes the verification time (collateral validity, record
+  expiry).
+
+A registry or evidence file that cannot be read or parsed is a usage error
+(exit code `2`, no verdict), never a run without it.
+
+What the verdict does **not** cover:
+
+* **The gateway.** `verify-backend` reads backend evidence only. The header
+  reaches you through the gateway, and nothing in the backend evidence commits
+  your request or the response body: that the backend which minted this quote
+  is the one that produced your response rests on the gateway. Verify the
+  gateway with `verify --tls-leaf`, on the connection you send the request on,
+  as steps 1 and 3 above do.
+* **Which model the record is for.** Any active record passes; the registry's
+  policy is "any active record". `PASS registry-match` names the record, and
+  nothing compares it with the model your request named.
+* **The machine, the InitData content and the GPUs**, as the lines above say.
+  The InitData content is not evaluated even when the document is presented
+  and hashes to `MRCONFIGID`.
+* **The labels** `role`, `subject` and `runtime_class`. They are not signed,
+  and this verifier does not read them.
+* **The keyset's keys in use.** The keyset is bound to the quote (check 15).
+  A client has no connection to the backend to compare its TLS key with the
+  keyset's `tls_public_keys`, and this evidence carries no signature made with
+  its `signing_keys`.
+* Everything [the built-in Intel DCAP path](#built-in-intel-dcap-path-what-is-and-is-not-checked)
+  lists as not checked (event log payloads, `XFAM`, the TCB evaluation
+  number, and the rest).
+
+Library callers use `decode_backend_evidence` and `verify_backend_evidence`
+(`BackendEvidenceInput`), which returns a `BackendVerdict`. The library makes
+no network call: the caller passes
+`IntelCollateralInput::Collateral`, or `IntelCollateralInput::Unavailable`
+with a reason, which fails the quote check.
 
 ## AMD revocation (CRL)
 
@@ -443,10 +749,11 @@ optional machine-identity expectation:
   `--no-reference-signature` leaves it unchecked) and reports
   `UNPINNED legacy reference (chip_id not checked)`.
 
-Status for TDX PIID: the verifier checks a relayed TDX quote against Intel
-collateral and matches its PIID (see the next section). The published registry
-(revision 3) carries no TDX `machine_identity` yet, so today every TDX record
-reports `UNPINNED`. Vendor machine custody remains a TCB caveat.
+Status for TDX PIID: the verifier checks a TDX quote against Intel collateral
+and matches its PIID (see the next section). The published registry (revision
+7, read 2026-12-17) carries no TDX `machine_identity` in any record, so today
+every TDX record reports `UNPINNED`. Vendor machine custody remains a TCB
+caveat.
 
 ## Machine identity (Intel TDX PIID) pinning
 
@@ -518,6 +825,11 @@ must have a PIID; Processor CA collateral must not have one.
   `FAIL tdx-evidence-binding` line).
 * A selected legacy record with neither direct identity nor direct custody is
   explicitly `UNPINNED`; it is not an identity PASS.
+* `verify_backend_evidence` (`verify-backend`) applies the same matcher to the
+  header evidence. It differs in two ways: the quote is verified whether or
+  not the record carries an identity, and no identity decision is made for
+  evidence that is not bound to the caller's nonce (`SKIP tdx-machine-identity
+  tdx-evidence-unbound`).
 
 `match_any_active_record` retains its id-only result for compatibility.
 `match_any_active_record_with_identity` returns the selected `Record`, including
@@ -585,7 +897,8 @@ Not checked, or checked less than you might assume:
 * **Known upcoming change (2026-12-08).** Intel serves two TCB evaluations for
   this platform family (FMSPC `00a06d080000`): the default `update=standard`
   is evaluation 20, `update=early` is evaluation 22. The verifier fetches the
-  default. Evaluation 22 rates the captured machines `OutOfDate`; evaluation
+  default. On 2026-12-17 the default was still evaluation 20, and it rated the
+  live backend `UpToDate` (the `verify-backend` run above). Evaluation 22 rates the captured machines `OutOfDate`; evaluation
   20 rates them `UpToDate`. The default stays `UpToDate` only (decision of
   2026-12-08), and KubeTEE will update the TDX hosts before Intel makes 22 the
   default. If a host is still unpatched when that happens, its
@@ -618,20 +931,33 @@ Not checked, or checked less than you might assume:
   `HTTPS_PROXY` and `ALL_PROXY` are honoured, as for AMD KDS; unset them to
   connect directly. The documents are verified against the Intel SGX Root CA
   whatever the transport returned.
-* **The nonce of a relayed quote.** By default it must be the envelope's
-  `nonce`. No gateway envelope that relays a backend quote was available when
-  this was written, so the default is untested against a live relay; the test
-  vectors are backend envelopes placed at `evidence.backend` with
-  `--tdx-nonce`.
-* **No end-to-end `VERDICT PASS` test with TDX identity.** The SNP gateway
-  fixture the TDX captures are placed in has a known `FAIL request-binding`,
-  so the tests read the TDX lines of a run whose verdict is FAIL.
-* **GPU evidence** in the backend envelope (`gpu`) is not verified.
+* **The relayed-node form of `verify`.** The gateway returns backend evidence
+  with each request, in the `X-KubeTEE-Backend-Evidence` header; its
+  `/v1/attestation` envelope relays no backend node. `verify`'s handling of an
+  envelope with a node at `evidence.tdx` or `evidence.backend` is therefore
+  tested only on backend captures placed there with `--tdx-nonce`, never
+  against a live envelope, and in that form the registry match reads the
+  node's JSON registers (compared with the quote only when collateral is
+  present). `verify-backend` is the path tested against the live gateway.
+* **End-to-end verdicts.** `verify-backend` has an end-to-end
+  `VERDICT PASS backend-evidence` test on a live capture with the published
+  registry, whose record pins no machine; the identity PASS is tested with
+  registries signed in the test by a throwaway key. `verify` has no
+  end-to-end `VERDICT PASS` test with a TDX node: the SNP gateway fixture the
+  TDX captures are placed in has a known `FAIL request-binding`, so those
+  tests read the TDX lines of a run whose verdict is FAIL.
+* **GPU evidence** (`gpu`) is not verified. `verify-backend` reports it in one
+  `UNVERIFIED gpu-evidence` line (`UNPROVEN gpu-evidence` when the block is
+  absent) and always lists it as not proven; `verify` does not read it.
+* **The InitData content.** `verify-backend` checks at most that a presented
+  document hashes to `MRCONFIGID`; it evaluates none of its settings.
 * **Quote version 5, TD 1.5 reports, and quotes without an embedded PCK chain**
   are refused, not verified. There is no test vector for them.
 * **TCB statuses other than `UpToDate`** and **Processor CA** platforms have no
   real test vector: both captured machines are `UpToDate` Platform CA
-  platforms.
+  platforms, on 2026-12-08 and on 2026-12-17. The `verify-backend` verdict
+  wording for a platform that passes on an accepted weaker status is tested
+  on the function that builds the line, not on a quote.
 * The PIID says which platform signed the quote. It does not say who operates
   that platform; that is what `machine_custody` records, as a claim.
 
@@ -744,6 +1070,18 @@ a wrong nonce, altered InitData, an altered event log, a PCK chain spliced in
 from the other machine, tampered TCB info, QE identity, CRLs and root, a DEBUG
 attribute and a missing keyset each fail for their own reason.
 
+`tests/fixtures/backend_evidence/` holds two `X-KubeTEE-Backend-Evidence`
+header values as `llm.kubetee.ai` served them on 2026-12-17 (two requests to
+one guest), the Intel collateral fetched for them and the registry published
+then (revision 7); `SOURCES.md` there records sources and checksums.
+`tests/backend_evidence.rs` and `tests/cli_backend_evidence.rs` verify them
+end to end against the built-in signing key and show that a wrong nonce, an
+edited statement, the quote of the other request, registers that match no
+record (the registry published on 2026-12-08), a flipped quote byte, missing
+collateral, an unsigned or edited registry, an unlisted or revoked PIID,
+InitData that does not hash to `MRCONFIGID`, and JSON registers of a listed
+machine added to another machine's evidence each fail for their own reason.
+
 `tests/fixtures/amd/` holds AMD's Milan, Genoa and Turin CRLs and ASVKs from
 KDS and the Trustee project's VLEK-signed sample report, with their sources
 and sha256 in `tests/fixtures/amd/SOURCES.md`. `tests/amd_revocation.rs`,
@@ -759,6 +1097,8 @@ wiring with the current serials.
 
 * `kubetee-subnet/docs/CLIENT-FACING-ATTESTATION.md` — the client-facing
   contract this verifier implements.
-* `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` — the `kubetee.attestation.v1`
-  binding spec (report_data = `sha256(jcs(statement)) ‖ 32 zeros`).
+* `kubetee-subnet/docs/ATTESTATION-SPEC-v2.md` — the binding spec. The
+  gateway serves `kubetee.attestation.v2` (check 3); the `sha256(statement) ‖
+  32 zeros` form of `kubetee.attestation.v1` is retired and this verifier
+  refuses it.
 * `gm-miner/attestd/src/kubetee_verify` — the deployed gm-miner verifier.

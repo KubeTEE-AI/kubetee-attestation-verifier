@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "kubetee-attestation-verifier",
-    about = "Independent, fail-closed AMD SEV-SNP verifier for the KubeTEE TEE attestation envelope",
+    about = "Independent, fail-closed verifier for KubeTEE TEE attestation: the gateway's AMD SEV-SNP envelope and a backend's Intel TDX evidence",
     version
 )]
 struct Cli {
@@ -156,6 +156,74 @@ enum Cmd {
         /// `amd-revocation` check FAILS. It is never skipped.
         #[arg(long)]
         amd_crl: Option<PathBuf>,
+    },
+    /// Verify the TDX backend evidence a request returned in the
+    /// `X-KubeTEE-Backend-Evidence` response header: the Intel DCAP quote
+    /// checks, the binding to the nonce you sent, the signed registry match
+    /// on the registers of the verified quote, and the machine identity.
+    /// The verdict covers the backend evidence only; verify the gateway that
+    /// relayed it with `verify`.
+    ///
+    /// Exit codes: 0 = every check passed and nothing was left open; 3 = no
+    /// check failed, but the verdict line names what was not proven or which
+    /// weaker Intel TCB status the caller accepted; 1 = a check failed; 2 =
+    /// usage or input error.
+    VerifyBackend {
+        /// File holding the `X-KubeTEE-Backend-Evidence` header value
+        /// (base64url JSON, as served). The decoded JSON object and the whole
+        /// header line are accepted too.
+        #[arg(long)]
+        backend_evidence: PathBuf,
+        /// The nonce you sent in `X-KubeTEE-Nonce` with that request (64 hex
+        /// characters). Take it from your own request, not from the response.
+        #[arg(long)]
+        nonce: String,
+        /// Path to the signed TDX registry (`tee-measurements-registry.json`).
+        #[arg(long)]
+        registry: PathBuf,
+        /// Additional served registry revisions for anti-rollback history
+        /// verification (repeatable), as for `verify`.
+        #[arg(long = "registry-revision")]
+        registry_revision: Vec<PathBuf>,
+        /// Monotonic floor: the highest registry `version` this verifier has
+        /// ever accepted (persist it across checks).
+        #[arg(long)]
+        min_revision: Option<u64>,
+        /// Pinned measurements signing key (base64url, 32 bytes). Default:
+        /// the built-in pinned key. This command has no unsigned mode.
+        #[arg(long)]
+        signing_key: Option<String>,
+        /// Intel collateral for the quote, as a JSON file. Skips the Intel
+        /// PCS fetch; the file goes through the same checks.
+        #[arg(long)]
+        tdx_collateral: Option<PathBuf>,
+        /// Fetch the collateral from Intel PCS (default) when no
+        /// --tdx-collateral file is given. `--intel-pcs=false` makes no
+        /// request; without a file the quote check then FAILS. The quote is
+        /// always verified: this command has no run without collateral.
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = true, num_args = 0..=1, default_missing_value = "true")]
+        intel_pcs: bool,
+        /// Write the collateral fetched from Intel PCS to this file, for a
+        /// later offline run with --tdx-collateral.
+        #[arg(long, conflicts_with = "tdx_collateral")]
+        save_tdx_collateral: Option<PathBuf>,
+        /// Also accept this Intel TCB status for the TDX platform
+        /// (repeatable; e.g. SWHardeningNeeded, OutOfDate). Default: only
+        /// UpToDate. Revoked is never accepted. The verdict line names the
+        /// statuses accepted this way, and a platform that passes on one of
+        /// them exits 3, not 0.
+        #[arg(long = "tdx-accept-tcb-status")]
+        tdx_accept_tcb_status: Vec<String>,
+        /// Fail unless the matched registry record pins the machine (a
+        /// `machine_identity` whose allowlist holds the quote's PIID).
+        /// Without this flag a record that pins no machine is reported as
+        /// UNPINNED: no check fails, the verdict lists "machine identity" as
+        /// not proven and the exit code is 3.
+        #[arg(long)]
+        require_tdx_machine_identity: bool,
+        /// Deterministic RFC 3339 verification time. Defaults to wall-clock UTC.
+        #[arg(long)]
+        now_iso: Option<String>,
     },
     /// Print the report's KDS query + the 672-byte signed body (diagnostics).
     Inspect { evidence: PathBuf },
@@ -346,16 +414,7 @@ fn main() {
             // Intel collateral for a relayed TDX quote: a file, else Intel PCS
             // when the record the registry selects carries an identity. A
             // record without one needs no collateral and makes no request.
-            let mut tdx_policy = kv::tdx_dcap::TdxQuotePolicy::default();
-            for status in &tdx_accept_tcb_status {
-                match kv::tdx_dcap::parse_tcb_status(status) {
-                    Ok(status) => tdx_policy.accepted_tcb_statuses.push(status),
-                    Err(e) => {
-                        eprintln!("--tdx-accept-tcb-status {status}: {e}");
-                        std::process::exit(2);
-                    }
-                }
-            }
+            let tdx_policy = tdx_quote_policy(&tdx_accept_tcb_status);
             let tdx_node = kv::tdx_evidence_node(&raw);
             let intel_collateral: Option<kv::tdx_dcap::IntelQuoteCollateral> = if let Some(path) =
                 &tdx_collateral
@@ -371,28 +430,12 @@ fn main() {
                     now_iso.as_deref(),
                 )
             {
-                let fetched = tdx_node
+                let quote = tdx_node
                     .as_ref()
                     .ok_or_else(|| "no TDX relay".to_string())
-                    .and_then(|node| kv::tdx_dcap::relayed_quote(node).map_err(|e| e.to_string()))
-                    .and_then(|quote| {
-                        kv::tdx_dcap::collateral_request(&quote).map_err(|e| e.to_string())
-                    })
-                    .and_then(|request| {
-                        kv::intel_pcs::fetch_collateral(&request).map_err(|e| e.to_string())
-                    });
-                match fetched {
-                    Ok(collateral) => {
-                        if let Some(path) = &save_tdx_collateral {
-                            let text = serde_json::to_string_pretty(&collateral)
-                                .expect("collateral serializes");
-                            if let Err(e) = std::fs::write(path, text + "\n") {
-                                eprintln!("cannot write {}: {e}", path.display());
-                                std::process::exit(2);
-                            }
-                        }
-                        Some(collateral)
-                    }
+                    .and_then(|node| kv::tdx_dcap::relayed_quote(node).map_err(|e| e.to_string()));
+                match fetch_intel_collateral(quote, save_tdx_collateral.as_ref()) {
+                    Ok(collateral) => Some(collateral),
                     Err(e) => {
                         eprintln!(
                             "note: Intel collateral fetch failed ({e}); the TDX machine identity cannot be verified"
@@ -489,7 +532,122 @@ fn main() {
             println!("{}", verdict.report());
             std::process::exit(if verdict.pass { 0 } else { 1 });
         }
+        Cmd::VerifyBackend {
+            backend_evidence,
+            nonce,
+            registry,
+            registry_revision,
+            min_revision,
+            signing_key,
+            tdx_collateral,
+            intel_pcs,
+            save_tdx_collateral,
+            tdx_accept_tcb_status,
+            require_tdx_machine_identity,
+            now_iso,
+        } => {
+            let evidence =
+                kv::decode_backend_evidence(&read(&backend_evidence)).unwrap_or_else(|e| {
+                    eprintln!("{}: {e}", backend_evidence.display());
+                    std::process::exit(2);
+                });
+            // A registry file that does not parse is a usage error, never a
+            // run without the registry.
+            let parse = |path: &PathBuf| -> serde_json::Value {
+                serde_json::from_str(&read(path)).unwrap_or_else(|e| {
+                    eprintln!("cannot parse registry {}: {e}", path.display());
+                    std::process::exit(2);
+                })
+            };
+            let registry_doc = parse(&registry);
+            let revision_docs: Vec<serde_json::Value> =
+                registry_revision.iter().map(parse).collect();
+            let hist: Vec<&serde_json::Value> = std::iter::once(&registry_doc)
+                .chain(revision_docs.iter())
+                .collect();
+            let tdx_policy = tdx_quote_policy(&tdx_accept_tcb_status);
+
+            // Intel collateral: a file, else Intel PCS. Without either the
+            // quote check fails; nothing below runs on an unverified quote.
+            let collateral: Result<kv::tdx_dcap::IntelQuoteCollateral, String> =
+                if let Some(path) = &tdx_collateral {
+                    Ok(serde_json::from_str(&read(path)).unwrap_or_else(|e| {
+                        eprintln!("cannot parse TDX collateral {}: {e}", path.display());
+                        std::process::exit(2);
+                    }))
+                } else if intel_pcs {
+                    fetch_intel_collateral(
+                    kv::tdx_dcap::relayed_quote(&evidence).map_err(|e| e.to_string()),
+                    save_tdx_collateral.as_ref(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "Intel PCS fetch failed ({e}); supply --tdx-collateral FILE for offline use"
+                    )
+                })
+                } else {
+                    Err("--intel-pcs=false and no --tdx-collateral FILE".to_string())
+                };
+            let collateral_input = match &collateral {
+                Ok(collateral) => kv::IntelCollateralInput::Collateral(collateral),
+                Err(reason) => kv::IntelCollateralInput::Unavailable(reason),
+            };
+
+            let input = kv::BackendEvidenceInput {
+                evidence: &evidence,
+                nonce_hex: &nonce,
+                collateral: collateral_input,
+                policy: &tdx_policy,
+                registry: &registry_doc,
+                registry_history: Some(hist.as_slice()),
+                min_revision,
+                signing_key_b64url: signing_key
+                    .as_deref()
+                    .unwrap_or(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
+                require_machine_identity: require_tdx_machine_identity,
+                now_iso: now_iso.as_deref(),
+            };
+            let verdict = kv::verify_backend_evidence(&input);
+            println!("{}", verdict.report());
+            std::process::exit(verdict.exit_code());
+        }
     }
+}
+
+/// The accepted Intel TCB statuses: `UpToDate`, plus each status the caller
+/// named. An unknown status, or `Revoked`, is a usage error.
+fn tdx_quote_policy(extra: &[String]) -> kv::tdx_dcap::TdxQuotePolicy {
+    let mut policy = kv::tdx_dcap::TdxQuotePolicy::default();
+    for status in extra {
+        match kv::tdx_dcap::parse_tcb_status(status) {
+            Ok(status) => policy.accepted_tcb_statuses.push(status),
+            Err(e) => {
+                eprintln!("--tdx-accept-tcb-status {status}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    policy
+}
+
+/// Fetch the Intel collateral for a raw quote from Intel PCS, and write it to
+/// `save` when given. What to ask for is read from the quote before anything
+/// is verified; the quote and the documents are both verified afterwards.
+fn fetch_intel_collateral(
+    quote: Result<Vec<u8>, String>,
+    save: Option<&PathBuf>,
+) -> Result<kv::tdx_dcap::IntelQuoteCollateral, String> {
+    let collateral = quote
+        .and_then(|quote| kv::tdx_dcap::collateral_request(&quote).map_err(|e| e.to_string()))
+        .and_then(|request| kv::intel_pcs::fetch_collateral(&request).map_err(|e| e.to_string()))?;
+    if let Some(path) = save {
+        let text = serde_json::to_string_pretty(&collateral).expect("collateral serializes");
+        if let Err(e) = std::fs::write(path, text + "\n") {
+            eprintln!("cannot write {}: {e}", path.display());
+            std::process::exit(2);
+        }
+    }
+    Ok(collateral)
 }
 
 /// Whether the record the registry selects for the relayed TDX registers

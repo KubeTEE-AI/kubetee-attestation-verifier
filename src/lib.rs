@@ -1,9 +1,12 @@
-//! Independent, fail-closed AMD SEV-SNP verifier for the KubeTEE TEE
-//! attestation envelope (`kubetee.attestation.v2`).
+//! Independent, fail-closed verifier for KubeTEE TEE attestation: the
+//! gateway's AMD SEV-SNP envelope (`kubetee.attestation.v2`) and the Intel TDX
+//! evidence of the backend that served a request.
 //!
 //! This crate is the reference verifier partners (Chutes, SayGM, gm-miner)
 //! can run to independently confirm a KubeTEE gateway's TEE evidence without
-//! trusting any KubeTEE-owned endpoint:
+//! trusting any KubeTEE-owned endpoint. [`verify`] checks the gateway
+//! envelope; [`verify_backend_evidence`] checks the backend evidence a
+//! request returns in `X-KubeTEE-Backend-Evidence` ([`backend_evidence`]).
 //!
 //!   1. **AMD chain** — ARK→ASK→VCEK from AMD KDS (or the envelope's
 //!      `cert_chain`), or ARK→ASVK→VLEK from the envelope when the caller
@@ -48,6 +51,7 @@
 //! Every check fails closed: a mismatch, a malformed field, or an absent
 //! expected value is an error, never a pass.
 
+pub mod backend_evidence;
 pub mod binding;
 pub mod ear;
 pub mod envelope;
@@ -60,6 +64,11 @@ pub mod snp;
 pub mod tdx_dcap;
 pub mod tdx_identity;
 
+pub use backend_evidence::{
+    BACKEND_EVIDENCE_HEADER, BackendEvidenceError, BackendEvidenceInput, BackendVerdict,
+    EXIT_COMPLETE, EXIT_FAIL, EXIT_NOT_PROVEN, IntelCollateralInput, NONCE_HEADER,
+    TDX_EVIDENCE_SCHEMA, decode_backend_evidence, verify_backend_evidence,
+};
 pub use binding::{
     BindingError, KEY_ATTESTATION_TAG, POSSESSION_ALG, POSSESSION_INPUT, PURPOSE_V2,
     decode_pkix_pubkey, keyset_digest, normalize_nonce, report_data_preimage_v2,
@@ -243,12 +252,12 @@ fn reference_measurement_pass(admitted: &registry::SnpReleaseMatch, authenticate
     }
 }
 
-/// Run the Intel DCAP checks on a relayed TDX quote and bind the evidence
-/// node to it, reporting one line per step.
-fn verify_tdx_relay(
+/// Run the Intel DCAP checks on the raw quote of a TDX evidence node,
+/// reporting `PASS tdx-quote` or `FAIL tdx-quote`.
+pub(crate) fn tdx_quote_step(
     node: &serde_json::Value,
-    dcap: &TdxDcapInput<'_>,
-    envelope: &Envelope,
+    collateral: &tdx_dcap::IntelQuoteCollateral,
+    policy: &tdx_dcap::TdxQuotePolicy,
     now: &str,
     lines: &mut Vec<String>,
 ) -> Result<tdx_dcap::VerifiedTdxQuote, ()> {
@@ -266,9 +275,9 @@ fn verify_tdx_relay(
                 );
             }
         };
-    let verified = match tdx_dcap::relayed_quote(node).and_then(|raw_quote| {
-        tdx_dcap::verify_tdx_quote(&raw_quote, dcap.collateral, now_unix, dcap.policy)
-    }) {
+    let verified = match tdx_dcap::relayed_quote(node)
+        .and_then(|raw_quote| tdx_dcap::verify_tdx_quote(&raw_quote, collateral, now_unix, policy))
+    {
         Ok(verified) => verified,
         Err(e) => return fail(lines, format!("tdx-quote: {e}")),
     };
@@ -285,6 +294,19 @@ fn verify_tdx_relay(
         hex::encode(verified.td_attributes),
         verified.zero_padding
     ));
+    Ok(verified)
+}
+
+/// Run the Intel DCAP checks on a relayed TDX quote and bind the evidence
+/// node to it, reporting one line per step.
+fn verify_tdx_relay(
+    node: &serde_json::Value,
+    dcap: &TdxDcapInput<'_>,
+    envelope: &Envelope,
+    now: &str,
+    lines: &mut Vec<String>,
+) -> Result<tdx_dcap::VerifiedTdxQuote, ()> {
+    let verified = tdx_quote_step(node, dcap.collateral, dcap.policy, now, lines)?;
     let nonce = dcap.nonce_hex.unwrap_or(&envelope.nonce);
     match tdx_dcap::verify_tdx_evidence_binding(node, &verified, nonce) {
         Ok(()) => {
@@ -295,7 +317,10 @@ fn verify_tdx_relay(
             );
             Ok(verified)
         }
-        Err(e) => fail(lines, format!("tdx-evidence-binding: {e}")),
+        Err(e) => {
+            lines.push(format!("FAIL tdx-evidence-binding: {e}"));
+            Err(())
+        }
     }
 }
 
@@ -321,6 +346,103 @@ fn amd_revocation(
         hex::encode(&verified.ark_serial),
         hex::encode(&verified.intermediate_serial),
     ))
+}
+
+/// Authenticate a supplied registry: its Ed25519 signature and that of every
+/// served revision under the pinned key, then the chain and the monotonic
+/// floor (Phase 6 §3.2). Reports one line per step and returns true only when
+/// both hold.
+///
+/// The registry is the trust root: a client that persists `min_revision` must
+/// never accept a rolled-back, chain-less, or splice-history registry. A
+/// present-but-unchained registry is REJECTED (no silent downgrade to the
+/// un-chained form, CVE-2026-100833 class).
+pub(crate) fn authenticate_registry(
+    registry: &serde_json::Value,
+    history: Option<&[&serde_json::Value]>,
+    min_revision: Option<u64>,
+    signing_key_b64url: Option<&str>,
+    lines: &mut Vec<String>,
+) -> bool {
+    let fail = |lines: &mut Vec<String>, msg: String| {
+        lines.push(format!("FAIL {msg}"));
+    };
+    let single = [registry];
+    let docs: &[&serde_json::Value] = match history {
+        Some(h) => h,
+        None => single.as_slice(),
+    };
+    // Authenticate the registry and every served revision BEFORE its
+    // version can be reported as verified: the chain hashes are unkeyed,
+    // so anyone can recompute them over an edited document, and a caller
+    // that persists the reported revision as its floor must never persist
+    // one no pinned key signed (fail-closed, on the SNP path too).
+    let registry_authenticated = match signing_key_b64url {
+        Some(key) => {
+            let unsigned = std::iter::once(registry)
+                .chain(docs.iter().copied())
+                .map(|doc| verify_registry_signature(doc, key))
+                .find_map(Result::err);
+            match unsigned {
+                None => {
+                    lines.push("PASS registry-signature ed25519".to_string());
+                    true
+                }
+                Some(e) => {
+                    fail(lines, format!("registry-signature: {e}"));
+                    false
+                }
+            }
+        }
+        None => {
+            fail(
+                lines,
+                "registry-signature: a supplied registry needs a pinned signing key (fail-closed)"
+                    .to_string(),
+            );
+            false
+        }
+    };
+    match verify_history(docs, min_revision) {
+        Ok((version, latest_content, latest_transition)) => {
+            let selected_version = registry.get("version").and_then(|value| value.as_u64());
+            let selected_links = verify_chain_links(registry);
+            match (selected_version, selected_links) {
+                (Some(selected_version), Ok((content, transition, _)))
+                    if selected_version == version
+                        && content == latest_content
+                        && transition == latest_transition =>
+                {
+                    if registry_authenticated {
+                        lines.push(format!(
+                            "PASS registry-anti-rollback chain-links revision {version} \
+                             transition {transition} floor {min_revision:?}"
+                        ));
+                    } else {
+                        lines.push(
+                            "SKIP registry-anti-rollback registry-unauthenticated".to_string(),
+                        );
+                    }
+                    registry_authenticated
+                }
+                (_, Ok(_)) => {
+                    fail(
+                        lines,
+                        "registry-latest-binding: selected registry version, chain.content_hash, or chain.transition_hash does not match the verified latest history member".to_string(),
+                    );
+                    false
+                }
+                (_, Err(e)) => {
+                    fail(lines, format!("registry-latest-binding: {e}"));
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            fail(lines, format!("registry-anti-rollback: {e}"));
+            false
+        }
+    }
 }
 
 pub fn verify(input: &VerifyInput<'_>) -> Verdict {
@@ -666,90 +788,16 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         });
 
     if let Some(registry) = input.registry {
-        // (3.5) Anti-rollback: chain + monotonic floor (Phase 6 §3.2). Runs for
-        // ANY supplied registry, before its records are used for matching — and
-        // even for a pure-SNP envelope — because the registry is the trust
-        // root: a client that persists `min_revision` must never accept a
-        // rolled-back, chain-less, or splice-history registry. A present-but-
-        // unchained registry is REJECTED (no silent downgrade to the un-chained
-        // form, CVE-2026-100833 class).
-        let single = [registry];
-        let docs: &[&serde_json::Value] = match input.registry_history {
-            Some(h) => h,
-            None => single.as_slice(),
-        };
-        // Authenticate the registry and every served revision BEFORE its
-        // version can be reported as verified: the chain hashes are unkeyed,
-        // so anyone can recompute them over an edited document, and a caller
-        // that persists the reported revision as its floor must never persist
-        // one no pinned key signed (fail-closed, on the SNP path too).
-        let registry_authenticated = match input.signing_key_b64url {
-            Some(key) => {
-                let unsigned = std::iter::once(registry)
-                    .chain(docs.iter().copied())
-                    .map(|doc| verify_registry_signature(doc, key))
-                    .find_map(Result::err);
-                match unsigned {
-                    None => {
-                        lines.push("PASS registry-signature ed25519".to_string());
-                        true
-                    }
-                    Some(e) => {
-                        fail(&mut lines, format!("registry-signature: {e}"));
-                        false
-                    }
-                }
-            }
-            None => {
-                fail(
-                    &mut lines,
-                    "registry-signature: a supplied registry needs a pinned signing key (fail-closed)"
-                        .to_string(),
-                );
-                false
-            }
-        };
-        let history_verified = match verify_history(docs, input.min_revision) {
-            Ok((version, latest_content, latest_transition)) => {
-                let selected_version = registry.get("version").and_then(|value| value.as_u64());
-                let selected_links = verify_chain_links(registry);
-                match (selected_version, selected_links) {
-                    (Some(selected_version), Ok((content, transition, _)))
-                        if selected_version == version
-                            && content == latest_content
-                            && transition == latest_transition =>
-                    {
-                        if registry_authenticated {
-                            lines.push(format!(
-                                "PASS registry-anti-rollback chain-links revision {version} \
-                             transition {transition} floor {:?}",
-                                input.min_revision
-                            ));
-                        } else {
-                            lines.push(
-                                "SKIP registry-anti-rollback registry-unauthenticated".to_string(),
-                            );
-                        }
-                        registry_authenticated
-                    }
-                    (_, Ok(_)) => {
-                        fail(
-                            &mut lines,
-                            "registry-latest-binding: selected registry version, chain.content_hash, or chain.transition_hash does not match the verified latest history member".to_string(),
-                        );
-                        false
-                    }
-                    (_, Err(e)) => {
-                        fail(&mut lines, format!("registry-latest-binding: {e}"));
-                        false
-                    }
-                }
-            }
-            Err(e) => {
-                fail(&mut lines, format!("registry-anti-rollback: {e}"));
-                false
-            }
-        };
+        // (3.5) Signature, then anti-rollback: chain + monotonic floor. Runs for
+        // ANY supplied registry, before its records are used for matching, and
+        // even for a pure-SNP envelope.
+        let registry_authenticated = authenticate_registry(
+            registry,
+            input.registry_history,
+            input.min_revision,
+            input.signing_key_b64url,
+            &mut lines,
+        );
 
         // The registry's `records[]` are TDX BACKEND registers. A pure SNP
         // gateway envelope has none -- the SNP measurement match above is the
@@ -761,7 +809,6 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                 );
             }
             Some(tdx_ev) => {
-                let registry_authenticated = history_verified && registry_authenticated;
                 let selection = registry_records(registry).and_then(|records| {
                     let obs = tdx_regs(tdx_ev);
                     match_any_active_record_with_identity(&obs, &records, &now).cloned()
