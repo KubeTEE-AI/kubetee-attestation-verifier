@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88.0"
 description = "RFC 9261 Exported Authenticator message codecs + exporter key derivation (KubeTEE connection binding core)"
-license = "Apache-2.0"
+license = "PolyForm-Shield-1.0.0"
 publish = false
 
 [dependencies]
