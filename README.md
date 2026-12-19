@@ -1102,3 +1102,7 @@ wiring with the current serials.
   32 zeros` form of `kubetee.attestation.v1` is retired and this verifier
   refuses it.
 * `gm-miner/attestd/src/kubetee_verify` — the deployed gm-miner verifier.
+
+## Licence
+
+Copyright (c) 2026 KubeTEE AI LTD. This repository is source-available under the [PolyForm Shield License 1.0.0](LICENSE) from 2026-12-19: any purpose is permitted except providing a product that competes with it, as the licence defines. Versions published before 2026-12-19 remain under Apache-2.0. It is not an open-source licence. The KubeTEE name and logo are not licensed.
