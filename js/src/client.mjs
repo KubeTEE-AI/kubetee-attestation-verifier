@@ -170,7 +170,7 @@ export function createClientWithTrust(options, trust) {
   /** @type {Map<string, {der: Uint8Array, fetchedAt: number}>} */
   const revocationLists = new Map();
   /**
-   * Per product, the `thisUpdate` of the newest revocation list this client accepted. A list from
+   * Per product, the `thisUpdate` of the newest authentic revocation list this client has seen. A list from
    * before it is refused: it would hide what AMD revoked since. Kept in `storage` when there is one.
    * @type {Map<string, number>}
    */
@@ -245,7 +245,7 @@ export function createClientWithTrust(options, trust) {
       if (error instanceof KubeTeeE2eeError) fail("amd-revocation", `no AMD revocation list (there is no unchecked pass): ${error.reason}`, { cause: error });
       throw error;
     }
-    // Kept only once a verification with it passed: see `verify`.
+    // Held once it is authenticated and found current: see `onRevocationList` in `verify`.
     return der;
   }
 
@@ -283,6 +283,13 @@ export function createClientWithTrust(options, trust) {
         reference: held.document,
         minReferenceVersion: referenceFloor,
         minRevocationListTime: (product) => revocationFloors.get(product),
+        // An authentic, current list is remembered and held at once, whatever it says and whatever
+        // the later checks say: a list that revokes must not be replaceable by an older one.
+        onRevocationList: (product, thisUpdate) => {
+          raiseRevocationFloor(product, thisUpdate);
+          const der = fetched.get(product);
+          if (der && revocationLists.get(product)?.der !== der) revocationLists.set(product, { der, fetchedAt: trust.now() });
+        },
         signingKey: trust.signingKey,
         roots: trust.roots,
         revocationList: async (product) => {
@@ -293,12 +300,6 @@ export function createClientWithTrust(options, trust) {
           return der;
         },
       });
-      for (const [product, der] of fetched) {
-        if (!revocationLists.has(product) || revocationLists.get(product).der !== der) {
-          revocationLists.set(product, { der, fetchedAt: trust.now() });
-        }
-      }
-      raiseRevocationFloor(key.product, key.revocationListTime);
       return key;
     };
     let held = await loadReference(false, signal);

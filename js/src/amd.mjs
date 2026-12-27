@@ -295,11 +295,13 @@ export async function verifyHardwareReport(reportNode, chainNode, { now, roots =
  *
  * @param {Uint8Array | undefined} der  the list, DER
  * @param {Pick<VerifiedReport, "product" | "ark" | "arkKey" | "arkSerial" | "intermediateSerial">} verified
- * @param {{now: number, minThisUpdate?: number}} options  `minThisUpdate`: the `thisUpdate` of the
- *   newest list accepted before; an older list is refused
+ * @param {{now: number, minThisUpdate?: number, onAuthenticList?: (thisUpdate: number) => void}} options
+ *   `minThisUpdate`: the `thisUpdate` of the newest list seen before; an older list is refused.
+ *   `onAuthenticList`: called once the list is authenticated, current and not older than that,
+ *   before its verdict
  * @returns {Promise<{thisUpdate: number, nextUpdate: number}>}
  */
-export async function checkRevocation(der, verified, { now, minThisUpdate }) {
+export async function checkRevocation(der, verified, { now, minThisUpdate, onAuthenticList }) {
   const no = (message, cause, code) => fail("amd-revocation", message, { cause, code });
   if (!(der instanceof Uint8Array)) no("no AMD revocation list (there is no unchecked pass)");
   let list;
@@ -325,6 +327,10 @@ export async function checkRevocation(der, verified, { now, minThisUpdate }) {
   if (minThisUpdate !== undefined && list.thisUpdate < minThisUpdate) {
     no(`the list (thisUpdate ${iso(list.thisUpdate)}) is older than one this client accepted before (${iso(minThisUpdate)}): refusing an older list`);
   }
+  // From here on the list is AMD's, current, and not older than one seen: it counts, whatever it
+  // says. A caller that remembers it does so now, before the verdict, so that a list that revokes
+  // cannot be replaced by an older one on the next call.
+  onAuthenticList?.(list.thisUpdate);
   const critical = [...list.extensions, ...list.revoked.flatMap((entry) => entry.extensions)].find((e) => e.critical);
   if (critical) no(`the list carries an unsupported critical extension ${critical.id}`);
   for (const [name, serial] of /** @type {const} */ ([

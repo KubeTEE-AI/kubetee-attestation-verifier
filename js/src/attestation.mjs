@@ -53,7 +53,9 @@ const framed = (bytes) => concat(bigEndian(bytes.length, 8), bytes);
  * @property {(product: string) => Promise<Uint8Array | undefined>} revocationList  AMD's list for the product, DER
  * @property {number} [minReferenceVersion]  the highest version of the published list accepted before
  * @property {(product: string) => number | undefined} [minRevocationListTime]  `thisUpdate` of the newest
- *   revocation list accepted before for the product; an older list is refused
+ *   revocation list seen before for the product; an older list is refused
+ * @property {(product: string, thisUpdate: number) => void} [onRevocationList]  called when a revocation
+ *   list was authenticated and found current, before its verdict and whatever the later checks say
  * @property {string} [signingKey]        trust root of the published list; the pinned key when absent
  * @property {ReadonlyArray<{product: string, der: Uint8Array}>} [roots]  AMD roots; the pinned ones when absent
  */
@@ -265,6 +267,7 @@ export async function verifyAttestation(envelope, options) {
   const revocation = await checkRevocation(await revocationList(verified.product), verified, {
     now,
     minThisUpdate: minRevocationListTime?.(verified.product),
+    onAuthenticList: (thisUpdate) => options.onRevocationList?.(verified.product, thisUpdate),
   });
 
   await authenticateReference(reference, {

@@ -347,6 +347,25 @@ test("a revocation is final, and an older revocation list is not taken in place 
   honest = true;
   await refused(client.verify(), "amd-revocation", /older than/);
 
+  // 2b. A client whose very first list says REVOKED: that list is authentic and current, so it
+  //     counts. The older list on the next call is refused, and the first one is not read twice.
+  lists.length = 0;
+  honest = false;
+  client = clientFor(world, { fetch: forging, publicFetch: serving([world.revocationList, before]) });
+  await refused(client.verify(), "amd-revocation", /REVOKED/);
+  await refused(client.verify(), "amd-revocation", /REVOKED/);
+  assert.equal(lists.length, 1, "the list that revoked is held, not asked for again");
+  const aged = clockOf(world);
+  client = clientFor(world, { clock: aged, fetch: forging, publicFetch: serving([world.revocationList, before]) });
+  await refused(client.verify(), "amd-revocation", /REVOKED/);
+  pass(aged, 61 * 60 * 1000);
+  await refused(client.verify(), "amd-revocation", /older than/);
+  // The same across visits: the storage remembers a list that revoked.
+  const remembered = new Map();
+  const memory = { getItem: (name) => remembered.get(name) ?? null, setItem: (name, value) => remembered.set(name, value) };
+  await refused(clientFor(world, { storage: memory, fetch: forging, publicFetch: serving([world.revocationList]) }).verify(), "amd-revocation", /REVOKED/);
+  await refused(clientFor(world, { storage: memory, fetch: forging, publicFetch: serving([before]) }).verify(), "amd-revocation", /older than/);
+
   // 3. Across visits, with a storage: a new client that is served the older list first.
   const stored = new Map();
   const storage = { getItem: (name) => stored.get(name) ?? null, setItem: (name, value) => stored.set(name, value) };
