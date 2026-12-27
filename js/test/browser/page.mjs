@@ -162,6 +162,29 @@ await run("attacks are refused in the browser too", async () => {
     clientFor(world, { fetch: middle({ request: async (url) => (isAttestation(url) ? json(await attacker.instances[0].attest(new URL(url).searchParams.get("nonce"))) : null) }) }).chat(ask("secret")),
     "amd-root",
   );
+  // A complete forged report (right nonce, keyset, measurement, HOST_DATA, a published machine)
+  // signed with the server's own key: beside the genuine chain, and under a chain of its own.
+  for (const [chain, check] of [["genuine-chain", "report-signature"], ["own-chain", "amd-root"]]) {
+    const forger = await world.makeForger(chain);
+    await refused(
+      clientFor(world, { fetch: middle({ request: async (url) => (isAttestation(url) ? json(await forger.attest(new URL(url).searchParams.get("nonce"))) : null) }) }).chat(ask("secret")),
+      check,
+    );
+  }
+  // An envelope without AMD's certificates: asked again, then refused; never used.
+  await refused(
+    clientFor(world, {
+      fetch: middle({
+        response: async (genuine, url) => {
+          if (!isAttestation(url)) return null;
+          const envelope = await genuine.json();
+          delete envelope.evidence.snp.cert_chain;
+          return json(envelope);
+        },
+      }),
+    }).chat(ask("secret")),
+    "amd-chain",
+  );
   // The published list, altered or signed by another key.
   await refused(clientFor(world, { publicFetch: attacker.publicFetch }).chat(ask("secret")), "reference-signature");
   // A plain answer; a forged "unsupported" answer.

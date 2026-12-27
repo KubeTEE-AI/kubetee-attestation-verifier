@@ -50,7 +50,10 @@ export class KubeTeeE2eeError extends Error {
     this.check = check;
     /** The reason, without the check's name. */
     this.reason = message;
-    /** For "refused": the code of the gateway's encryption layer. It is not authenticated. */
+    /**
+     * For "refused": the code of the gateway's encryption layer. It is not authenticated.
+     * For "amd-chain": "no_certificates" when the envelope carried no AMD certificates at all.
+     */
     this.code = details.code;
     /** The HTTP status of an answer that was not accepted. It is not authenticated. */
     this.status = details.status;

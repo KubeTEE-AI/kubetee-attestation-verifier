@@ -66,6 +66,9 @@ function requireVcek(report) {
   fail("amd-signing-key", `SIGNING_KEY ${key} is reserved`);
 }
 
+/** `code` of the "amd-chain" refusal for an envelope that carries no certificates at all. */
+export const NO_CERTIFICATES = "no_certificates";
+
 /**
  * The three certificates of `evidence.snp.cert_chain`, by role. Entries are
  * `{cert_type: "VCEK" | "ASK" | "ARK", data: [bytes]}`; exactly one per role.
@@ -74,7 +77,14 @@ function requireVcek(report) {
  * @returns {{ark: Uint8Array, intermediate: Uint8Array, leaf: Uint8Array}}
  */
 function chainFromEnvelope(chain) {
-  if (!Array.isArray(chain)) fail("amd-chain", "the envelope carries no certificate chain");
+  if (chain === undefined || chain === null || (Array.isArray(chain) && chain.length === 0)) {
+    // Seen from a gateway instance in its first minutes. It is a failed check like any other: the
+    // caller may ask again with a new nonce, and nothing is accepted without the certificates.
+    fail("amd-chain", "the envelope carries no AMD certificates (VCEK, ASK, ARK): without them the hardware report cannot be checked", {
+      code: NO_CERTIFICATES,
+    });
+  }
+  if (!Array.isArray(chain)) fail("amd-chain", "the envelope's certificate chain is not a list");
   /** @type {Record<string, Uint8Array>} */
   const roles = {};
   for (const entry of chain) {

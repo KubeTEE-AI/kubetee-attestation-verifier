@@ -111,8 +111,7 @@ export async function makeAuthority({ product = "Genoa", now = NOW, intermediate
   }
 
   /** A processor: its id, its signing key, and the VCEK certificate AMD would issue for it. */
-  async function makeChip({ tcb = TCB, certifiedTcb = tcb, certificateValidity = validity } = {}) {
-    const chipId = randomBytes(64);
+  async function makeChip({ tcb = TCB, certifiedTcb = tcb, certificateValidity = validity, chipId = randomBytes(64) } = {}) {
     const key = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-384" }, true, ["sign", "verify"]);
     const spl = (value) => der.integer(value);
     const vcek = await certificate({
@@ -342,8 +341,8 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
     return signer.sign(document);
   };
 
-  async function makeInstance(index, { domain = gateway } = {}) {
-    const chip = await authority.makeChip();
+  async function makeInstance(index, { domain = gateway, chip } = {}) {
+    chip ??= await authority.makeChip();
     const e2ee = await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
     const publicKey = new Uint8Array(await subtle.exportKey("raw", e2ee.publicKey));
     const spki = concat(X25519_SPKI_PREFIX, publicKey);
@@ -485,6 +484,29 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
 
   for (let index = 0; index < instances; index++) world.instances.push(await makeInstance(index));
   world.makeInstance = makeInstance;
+
+  /**
+   * What a server between the page and the gateway can forge without a genuine processor: an
+   * instance whose envelopes are complete and consistent for this gateway (its name, its published
+   * launch measurement, its init data and HOST_DATA, the chip id of a published machine, the
+   * nonce it is asked for) and bind a key of the forger's own. The one thing wrong is who signed
+   * the hardware report: a P-384 key the forger made.
+   *
+   * - "genuine-chain": the gateway's genuine VCEK, ASK and ARK are served beside the report.
+   * - "own-chain": certificates of the forger's own making, shaped like AMD's, whose VCEK holds
+   *   the forger's key and names the published machine. `forger.trust` is what one would have to
+   *   pin for this envelope to pass.
+   * @param {"genuine-chain" | "own-chain"} chain
+   */
+  world.makeForger = async (chain) => {
+    const genuine = world.instances[0].chip;
+    const own = await makeAuthority({ product: authority.product, now });
+    const made = await own.makeChip({ chipId: genuine.chipId });
+    const forger = await makeInstance(100, { chip: chain === "own-chain" ? made : { chipId: genuine.chipId, chain: genuine.chain, report: made.report } });
+    forger.trust = { roots: [own.root], signingKey: world.trust.signingKey };
+    forger.revocationList = await own.revocationList();
+    return forger;
+  };
   world.apiKey = "synthetic-api-key";
   world.reference = await world.referenceDocument();
   world.revocationList = await authority.revocationList();

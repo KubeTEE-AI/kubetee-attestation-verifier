@@ -243,6 +243,56 @@ test("old firmware and unknown machines are refused", async () => {
 
 // --- the hardware chain ---------------------------------------------------------------------------------
 
+test("a complete forged report, signed with a key that is not a processor's, is refused", async () => {
+  const view = (forger) => ({ ...forger.trust, reference: world.reference, revocationList: async () => forger.revocationList });
+
+  // Right nonce, right gateway name, the published measurement, the published init data and
+  // HOST_DATA, the chip id of a published machine, a consistent keyset that binds the forger's
+  // key: everything a server in the middle can compute. Signed with a key of its own.
+  // 1. The gateway's genuine VCEK, ASK and ARK served beside it: they are not what signed it.
+  let forger = await world.makeForger("genuine-chain");
+  let nonce = newNonce();
+  let env = await forger.attest(nonce);
+  assert.deepEqual(env.evidence.snp.cert_chain, world.instances[0].chip.chain);
+  assert.deepEqual(env.evidence.snp.attestation_report.measurement, [...world.measurement]);
+  await refused(verifyAttestation(env, options(nonce)), "report-signature");
+
+  // 2. A chain of the forger's own making, whose VCEK holds the forger's key and names the
+  //    published machine. Chain, VCEK binding and report signature are all consistent.
+  forger = await world.makeForger("own-chain");
+  nonce = newNonce();
+  env = await forger.attest(nonce);
+  await refused(verifyAttestation(env, options(nonce)), "amd-root");
+  // Proof that the forgery is complete: it passes every other check for whoever pins its root.
+  assert.equal((await verifyAttestation(env, options(nonce, view(forger)))).kid, forger.kid);
+
+  // 3. The forger's VCEK under the genuine ASK and ARK: the ASK did not sign it.
+  env = await forger.attest(nonce);
+  env.evidence.snp.cert_chain[1] = world.instances[0].chip.chain[1];
+  env.evidence.snp.cert_chain[2] = world.instances[0].chip.chain[2];
+  await refused(verifyAttestation(env, options(nonce)), "amd-chain", /did not sign the VCEK/);
+  // 4. The forger's VCEK and ASK under the genuine ARK: the ARK did not sign that ASK.
+  env = await forger.attest(nonce);
+  env.evidence.snp.cert_chain[2] = world.instances[0].chip.chain[2];
+  await refused(verifyAttestation(env, options(nonce)), "amd-chain", /did not sign the ASK/);
+});
+
+test("an envelope without AMD's certificates is refused, with a reason of its own", async () => {
+  for (const change of [(e) => delete e.evidence.snp.cert_chain, (e) => (e.evidence.snp.cert_chain = null), (e) => (e.evidence.snp.cert_chain = [])]) {
+    const { nonce, env } = await envelope(change);
+    await assert.rejects(verifyAttestation(env, options(nonce)), (error) => {
+      assert.ok(error instanceof KubeTeeE2eeError);
+      assert.equal(error.check, "amd-chain");
+      assert.equal(error.code, "no_certificates");
+      assert.match(error.reason, /no AMD certificates/);
+      return true;
+    });
+  }
+  // A chain that is there and incomplete is not that case.
+  const { nonce, env } = await envelope((e) => e.evidence.snp.cert_chain.pop());
+  await assert.rejects(verifyAttestation(env, options(nonce)), (error) => error.check === "amd-chain" && error.code === undefined);
+});
+
 test("a broken AMD chain is refused", async () => {
   const other = await makeAuthority({});
   const foreign = await other.makeChip();

@@ -5,6 +5,7 @@
 // sends chat requests encrypted to them. It never sends a request in plain, whatever answer it gets.
 
 import { AMD_ROOTS } from "./amd-roots.mjs";
+import { NO_CERTIFICATES } from "./amd.mjs";
 import { verifyAttestation } from "./attestation.mjs";
 import { concat, fromUtf8, randomBytes, toHex, utf8 } from "./bytes.mjs";
 import { KubeTeeE2eeError, fail } from "./errors.mjs";
@@ -23,6 +24,8 @@ const REFERENCE_REREAD_AFTER_MS = 5 * 1000;
 /** Answers that are not ciphertext are small; more than this is not read. */
 const MAX_CLEAR_ANSWER_BYTES = 2 * 1024 * 1024;
 const BUSY_RETRIES = 2;
+/** An envelope without AMD's certificates (an instance in its first minutes) is asked for again this often. */
+const NO_CERTIFICATES_RETRIES = 2;
 const STORAGE_KEY = "kubetee-e2ee:reference-version";
 
 /**
@@ -261,8 +264,27 @@ export function createClientWithTrust(options, trust) {
 
   const newNonce = () => toHex(randomBytes(32));
 
-  /** Ask for an attestation with a new nonce, and verify it. */
+  /**
+   * Ask for an attestation and verify it. An envelope that carries no AMD certificates fails the
+   * check like any other; it is then asked for again, each time with a new nonce, a bounded
+   * number of times. Nothing is ever accepted without the certificates.
+   */
   async function attest(signal) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await attestOnce(signal);
+      } catch (error) {
+        if (!isBare(error) || attempt >= NO_CERTIFICATES_RETRIES) throw error;
+        await trust.sleep(1000);
+      }
+    }
+  }
+
+  /** The refusal of an envelope that carried no AMD certificates at all. */
+  const isBare = (error) => error instanceof KubeTeeE2eeError && error.check === "amd-chain" && error.code === NO_CERTIFICATES;
+
+  /** One attestation call with a new nonce, verified. */
+  async function attestOnce(signal) {
     const nonce = newNonce();
     let response;
     try {
@@ -364,14 +386,30 @@ export function createClientWithTrust(options, trust) {
         }
         const before = new Set(keys.keys());
         const envelope = body.attestation;
-        // The same checks as for a first attestation, all of them, for the nonce of this request.
-        const key = envelope !== null && typeof envelope === "object" ? await verify(envelope, nonce) : await attest(signal);
-        if (before.has(key.kid)) {
-          fail("refused", "an instance whose key this request was encrypted to answered that it holds none of the keys", {
-            code,
-            status: response.status,
-          });
+        let inAnswer = envelope !== null && typeof envelope === "object";
+        if (inAnswer) {
+          // The same checks as for a first attestation, all of them, for the nonce of this request.
+          let key;
+          try {
+            key = await verify(envelope, nonce);
+          } catch (error) {
+            // The instance that answered has no AMD certificates yet (it has just started). Its
+            // envelope is not used. The client asks the gateway itself, as for an answer that
+            // carries no envelope.
+            if (!isBare(error)) throw error;
+            inAnswer = false;
+            await trust.sleep(1000);
+          }
+          if (inAnswer && before.has(key.kid)) {
+            fail("refused", "an instance whose key this request was encrypted to answered that it holds none of the keys", {
+              code,
+              status: response.status,
+            });
+          }
         }
+        // No usable envelope in the answer: an attestation call of the client's own, with a new
+        // nonce. It may be answered by another instance, one whose key the client holds already.
+        if (!inAnswer) await attest(signal);
         accepted += 1;
         continue;
       }

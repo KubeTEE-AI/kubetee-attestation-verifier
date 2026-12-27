@@ -218,6 +218,96 @@ test("a key swapped by the application's server is refused, and nothing is encry
   assert.equal(world.decrypted.length, 0);
 });
 
+test("a forged report signed with the server's own key is refused, with the genuine chain or its own", async () => {
+  for (const [chain, check] of [["genuine-chain", "report-signature"], ["own-chain", "amd-root"]]) {
+    const forger = await world.makeForger(chain);
+    const serving = inTheMiddle(world, { request: async (url) => (isAttestation(url) ? json(await forger.attest(new URL(url).searchParams.get("nonce"))) : null) });
+    const client = clientFor(world, { fetch: serving });
+    await refused(client.chat(ask()), check);
+    assert.deepEqual(client.keys(), []);
+    // Handed over in a 409 instead: the request is not sent again.
+    const genuine = clientFor(world, {
+      fetch: inTheMiddle(world, {
+        request: async (url, init) => {
+          if (!isChat(url, init)) return null;
+          const nonce = new Headers(init.headers).get("x-kubetee-e2ee-nonce");
+          return json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_key_unknown" }, attestation: await forger.attest(nonce) }, 409, { "x-kubetee-e2ee-error": "kubetee_e2ee_key_unknown" });
+        },
+      }),
+    });
+    await refused(genuine.chat(ask()), check);
+    assert.ok(!genuine.keys().some((key) => key.kid === forger.kid));
+  }
+  assert.equal(world.decrypted.length, 0);
+});
+
+test("an instance that serves no AMD certificates yet is asked again, and never used without them", async () => {
+  const bare = (times) => {
+    let left = times;
+    return inTheMiddle(world, {
+      response: async (genuine, url) => {
+        if (!isAttestation(url) || left-- <= 0) return null;
+        const envelope = await genuine.json();
+        delete envelope.evidence.snp.cert_chain;
+        return json(envelope);
+      },
+    });
+  };
+  const attestations = () => world.log.filter((entry) => isAttestation(entry.url));
+  // Twice without certificates, then with: the third envelope, for a third nonce, is verified.
+  const clock = clockOf(world);
+  const client = clientFor(world, { fetch: bare(2), clock });
+  assert.equal((await client.chat(ask())).status, 200);
+  assert.equal(clock.slept, 2000);
+  const nonces = attestations().map((entry) => new URL(entry.url).searchParams.get("nonce"));
+  assert.equal(nonces.length, 3);
+  assert.equal(new Set(nonces).size, 3, "each attempt has a nonce of its own");
+
+  // Never with certificates: refused after three attempts, and no chat request was made.
+  reset();
+  const error = await refused(clientFor(world, { fetch: bare(Infinity) }).chat(ask()), "amd-chain", /no AMD certificates/);
+  assert.equal(error.code, "no_certificates");
+  assert.equal(attestations().length, 3);
+  assert.equal(chatRequests(world).length, 0);
+});
+
+test("a 409 answer without AMD certificates, or without an envelope, makes the client ask the gateway itself", async () => {
+  // The instance that answers 409 is often one that has just started. Its envelope is not used
+  // without the certificates; the client asks for an attestation itself and sends again.
+  for (const change of [(body) => delete body.attestation.evidence.snp.cert_chain, (body) => { delete body.attestation; body.attestation_error = "not ready"; }]) {
+    reset();
+    let changed = 0;
+    const client = clientFor(world, {
+      fetch: inTheMiddle(world, {
+        response: async (genuine, url, init) => {
+          if (!isChat(url, init) || genuine.status !== 409) return null;
+          const body = await genuine.json();
+          change(body);
+          changed += 1;
+          return json(body, 409, { "x-kubetee-e2ee-error": "kubetee_e2ee_key_unknown" });
+        },
+      }),
+    });
+    const answer = await client.chat(ask());
+    assert.equal(answer.status, 200);
+    assert.ok(changed >= 1, "the test must have met a 409");
+    assert.ok(chatRequests(world).length <= 6);
+    assert.equal(world.decrypted.length, 1, "the request ran once");
+  }
+});
+
+test("a gateway that offers no client encryption is refused with that reason, and nothing is sent", async () => {
+  // As the production gateway answers while the feature is off there: a genuine envelope, no key.
+  const off = inTheMiddle(world, {
+    request: async (url) => (isAttestation(url) ? json(await world.instances[0].attest(new URL(url).searchParams.get("nonce"), { e2ee: false })) : null),
+  });
+  const client = clientFor(world, { fetch: off });
+  await refused(client.chat(ask()), "e2ee-key", /lists no client encryption key/);
+  await refused(client.verify(), "e2ee-key");
+  assert.equal(chatRequests(world).length, 0);
+  assert.equal(world.plainCalls, 0);
+});
+
 test("a key swapped into a 409 answer is refused, and the request is not sent again", async () => {
   const key = await attackerKey();
   const client = clientFor(world, {

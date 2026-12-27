@@ -140,9 +140,9 @@ names are the values of `error.check`.
 | `protocol-label`, `request-binding` | `kubetee.attestation.v2` only. The SHA-256 of the canonical (RFC 8785) served keyset is the digest the bindings and the statement name; the statement is the canonical form of exactly its five values; the report data derived from the bound key, the nonce and that digest equals `REPORT_DATA` **inside the signed report**. |
 | `amd-signing-key` | The report is signed by a VCEK (no VLEK, no masked key, no reserved bits). |
 | `amd-root` | The served ARK is, byte for byte, AMD's Milan or Genoa root fixed in [`src/amd-roots.mjs`](src/amd-roots.mjs). |
-| `amd-chain` | ARK, ASK and VCEK, exactly one each; `SEV-<product>` and `SEV-VCEK`; each within its validity; RSA-PSS SHA-384 signatures ARK→ARK, ARK→ASK, ASK→VCEK; the report's processor is the root's. |
+| `amd-chain` | ARK, ASK and VCEK, exactly one each; `SEV-<product>` and `SEV-VCEK`; each within its validity; RSA-PSS SHA-384 signatures ARK→ARK, ARK→ASK, ASK→VCEK; the report's processor is the root's. An envelope without the certificates fails here (`error.code === "no_certificates"`); a gateway instance can lack them in its first minutes, so the client asks again twice, with a new nonce each time, and never goes on without them. |
 | `vcek-binding` | The VCEK names this chip (`hwID`) and this reported firmware (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`). |
-| `report-signature` | ECDSA P-384 over the report's signed bytes, rebuilt from the served fields, under the VCEK. |
+| `report-signature` | ECDSA P-384 over the report's signed bytes, rebuilt from the served fields, under the key read from the `SubjectPublicKeyInfo` of the VCEK that passed the chain check. |
 | `amd-revocation` | AMD's revocation list for the product: signed by the pinned root, current, and not listing the root or the ASK. No list, no pass. |
 | `reference-signature` | The published list is signed (Ed25519, RFC 8785) by the publisher key fixed in [`src/reference.mjs`](src/reference.mjs). |
 | `reference-anti-rollback` | The list is `kubetee.tee-measurements/2`, `active`, not dated in the future, and not older than a version this client accepted before. |
