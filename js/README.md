@@ -17,7 +17,7 @@ which sits between the browser and the gateway, relays ciphertext only.
   plain.
 
 Plain ES modules with JSDoc types, WebCrypto only, no dependency, no build step.
-About 3,000 lines in 12 files: 147 KB as source, 43 KB compressed (29 KB
+About 3,100 lines in 12 files: 150 KB as source, 44 KB compressed (29 KB
 without the comments).
 
 **What this is not.** It is client-to-gateway encryption. The gateway decrypts
@@ -74,7 +74,9 @@ arrived is authentic, the answer is incomplete.
 
 `chat(payload, { signal })` takes an `AbortSignal`; it stops every call the
 library makes for that request, the two public sources included. Several
-requests may run at once on one client.
+requests may run at once on one client: a check that was handed an older
+published list or an older AMD revocation list than another check of the same
+client has seen in the meantime is refused.
 
 `answer.modelGroup` is the model that answered, from the encrypted part of the
 answer. Compare it with the model you asked for: the API key your server adds

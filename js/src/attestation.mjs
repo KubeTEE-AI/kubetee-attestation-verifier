@@ -51,9 +51,11 @@ const framed = (bytes) => concat(bigEndian(bytes.length, 8), bytes);
  * @property {number} now                 verification time, seconds since 1970
  * @property {unknown} reference          the published list, parsed (it is authenticated here)
  * @property {(product: string) => Promise<Uint8Array | undefined>} revocationList  AMD's list for the product, DER
- * @property {number} [minReferenceVersion]  the highest version of the published list accepted before
+ * @property {number | (() => number | undefined)} [minReferenceVersion]  the highest version of the published
+ *   list accepted before, or a function that gives it (called once the list's signature is verified)
  * @property {(product: string) => number | undefined} [minRevocationListTime]  `thisUpdate` of the newest
- *   revocation list seen before for the product; an older list is refused
+ *   revocation list seen before for the product; an older list is refused. It is called after the
+ *   list at hand was authenticated, so a caller that runs several checks at once gives its live value
  * @property {(product: string, thisUpdate: number) => void} [onRevocationList]  called when a revocation
  *   list was authenticated and found current, before its verdict and whatever the later checks say
  * @property {string} [signingKey]        trust root of the published list; the pinned key when absent
@@ -266,7 +268,8 @@ export async function verifyAttestation(envelope, options) {
 
   const revocation = await checkRevocation(await revocationList(verified.product), verified, {
     now,
-    minThisUpdate: minRevocationListTime?.(verified.product),
+    // A function, so that the newest list seen is asked for after this list was authenticated.
+    minThisUpdate: () => minRevocationListTime?.(verified.product),
     onAuthenticList: (thisUpdate) => options.onRevocationList?.(verified.product, thisUpdate),
   });
 

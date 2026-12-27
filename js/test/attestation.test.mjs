@@ -293,6 +293,67 @@ test("an envelope without AMD's certificates is refused, with a reason of its ow
   await assert.rejects(verifyAttestation(env, options(nonce)), (error) => error.check === "amd-chain" && error.code === undefined);
 });
 
+test("the newest revocation list seen is asked for when the list has been authenticated, not before", async () => {
+  // Another check of the same client may see a newer list while this one is still verifying the
+  // signature of an older one. The older one must then be refused, and not reported as authentic.
+  const older = await world.authority.revocationList({ thisUpdate: NOW - 10 * 86_400, nextUpdate: NOW + 20 * 86_400, revoked: [] });
+  const newest = NOW - 86_400;
+  const { nonce, env } = await envelope();
+  let floor = NOW - 20 * 86_400;
+  let asked = 0;
+  const seen = [];
+  const outcome = verifyAttestation(
+    env,
+    options(nonce, {
+      revocationList: async () => {
+        // Raised a few steps after the list was handed over, long before its signature is checked.
+        (async () => {
+          for (let hop = 0; hop < 50; hop++) await Promise.resolve();
+          floor = newest;
+        })();
+        return older;
+      },
+      minRevocationListTime: () => {
+        asked += 1;
+        return floor;
+      },
+      onRevocationList: (product, thisUpdate) => seen.push(thisUpdate),
+    }),
+  );
+  await refused(outcome, "amd-revocation", /older than/);
+  assert.equal(asked, 1);
+  assert.deepEqual(seen, [], "an older list is not reported as the newest authentic one");
+  // With no newer list seen in the meantime, the same list passes and is reported.
+  const again = await envelope();
+  floor = NOW - 20 * 86_400;
+  await verifyAttestation(again.env, options(again.nonce, { revocationList: async () => older, minRevocationListTime: () => floor, onRevocationList: (product, thisUpdate) => seen.push(thisUpdate) }));
+  assert.deepEqual(seen, [NOW - 10 * 86_400]);
+});
+
+test("the highest version of the published list seen is asked for after its signature was verified", async () => {
+  const { nonce, env } = await envelope();
+  const version = world.reference.version;
+  let floor = version;
+  const raised = verifyAttestation(
+    env,
+    options(nonce, {
+      revocationList: async () => {
+        // Another check of the same client reads a newer list while this one is under way.
+        (async () => {
+          for (let hop = 0; hop < 50; hop++) await Promise.resolve();
+          floor = version + 1;
+        })();
+        return world.revocationList;
+      },
+      minReferenceVersion: () => floor,
+    }),
+  );
+  await refused(raised, "reference-anti-rollback", /below the version/);
+  const again = await envelope();
+  floor = version;
+  assert.equal((await verifyAttestation(again.env, options(again.nonce, { minReferenceVersion: () => floor }))).referenceVersion, version);
+});
+
 test("a certificate key that cannot be used is a refusal, not a crash", async () => {
   // An intermediate with an RSA key no implementation should accept (an even modulus). Under the
   // genuine root it is refused before its key is touched: the root did not sign it.

@@ -375,6 +375,96 @@ test("a revocation is final, and an older revocation list is not taken in place 
   assert.equal(chatRequests(world).filter((entry) => JSON.parse(entry.body).recipients.some((recipient) => recipient.kid === forger.kid)).length, 0);
 });
 
+test("two checks at once cannot bring an older revocation list back", async () => {
+  // The client has seen a list from 20 days ago; its held copy has aged out. Two checks start
+  // together. The first is served AMD's current list, which revokes an earlier intermediate; the
+  // second is served the list from 10 days ago, from before that revocation.
+  const revokedAuthority = await makeAuthority({ rootOf: world.authority, intermediateSerial: Uint8Array.of(0x02, 0x00, 0x01) });
+  const forger = await world.makeInstance(100, { chip: await revokedAuthority.makeChip({ chipId: world.instances[0].chip.chipId }) });
+  const oldest = await world.authority.revocationList({ thisUpdate: NOW - 20 * 86_400, nextUpdate: NOW + 10 * 86_400, revoked: [] });
+  const older = await world.authority.revocationList({ thisUpdate: NOW - 10 * 86_400, nextUpdate: NOW + 20 * 86_400, revoked: [] });
+  const answers = [oldest, world.revocationList, older];
+  let lists = 0;
+  let forging = false;
+  const clock = clockOf(world);
+  const client = clientFor(world, {
+    clock,
+    fetch: inTheMiddle(world, { request: async (url) => (forging && isAttestation(url) ? json(await forger.attest(new URL(url).searchParams.get("nonce"))) : null) }),
+    publicFetch: async (url) => {
+      if (String(url) === REFERENCE_URL) return world.publicFetch(url);
+      lists += 1;
+      const mine = new Response(answers.length > 1 ? answers.shift() : answers[0]);
+      // The second and third requests are answered together, once both were made: the two checks
+      // then hold their lists at the same moment.
+      if (lists === 2) await bothAsked;
+      if (lists === 3) {
+        // The current list is handed over first, the older one right behind it.
+        release();
+        for (let hop = 0; hop < 40; hop++) await Promise.resolve();
+      }
+      return mine;
+    },
+  });
+  let release;
+  const bothAsked = new Promise((resolve) => (release = resolve));
+  await client.verify();
+  pass(clock, 61 * 60 * 1000);
+  const outcomes = await Promise.allSettled([client.verify(), client.verify()]);
+  assert.equal(lists, 3);
+  // One check was served the current list and passes. The other was served the older one: it is
+  // refused, unless it had finished before the current list was seen.
+  const refusals = outcomes.filter((outcome) => outcome.status === "rejected");
+  assert.ok(refusals.length <= 1);
+  for (const refusal of refusals) {
+    assert.equal(refusal.reason.check, "amd-revocation");
+    assert.match(refusal.reason.message, /older than/);
+  }
+  // Whatever the order: the current list is the one held, and the revoked intermediate is refused
+  // by it, without the list being asked for again.
+  forging = true;
+  await refused(client.verify(), "amd-revocation", /REVOKED/);
+  assert.equal(lists, 3);
+  assert.ok(!client.keys().some((key) => key.kid === forger.kid));
+});
+
+test("two checks at once cannot bring an older published list back", async () => {
+  // Two checks start together and both read the published list. The first is served the version
+  // before the current one and goes on; while it waits for AMD's revocation list, the second is
+  // served the current version and finishes. The first must not then pass on the older list.
+  const current = world.reference;
+  const previous = await world.referenceDocument((document) => (document.version = current.version - 1));
+  let reads = 0;
+  let lists = 0;
+  let firstAsksForList, secondIsDone;
+  const firstAskedForList = new Promise((resolve) => (firstAsksForList = resolve));
+  const secondDone = new Promise((resolve) => (secondIsDone = resolve));
+  const client = clientFor(world, {
+    publicFetch: async (url) => {
+      if (String(url) === REFERENCE_URL) {
+        reads += 1;
+        if (reads === 1) return new Response(JSON.stringify(previous));
+        await firstAskedForList;
+        return new Response(JSON.stringify(current));
+      }
+      lists += 1;
+      if (lists === 1) {
+        firstAsksForList();
+        await secondDone;
+      }
+      return world.publicFetch(url);
+    },
+  });
+  const first = client.verify();
+  const second = client.verify();
+  assert.equal((await second).referenceVersion, current.version);
+  secondIsDone();
+  await refused(first, "reference-anti-rollback", /below the version/);
+  assert.equal(reads, 2);
+  // The held copy is the current version: the next check passes without reading the list again.
+  assert.equal((await client.verify()).referenceVersion, current.version);
+  assert.equal(reads, 2);
+});
+
 test("the caller's signal reaches every fetch, the public sources included", async () => {
   const controller = new AbortController();
   const seen = [];

@@ -222,6 +222,12 @@ export function createClientWithTrust(options, trust) {
       return fail("reference-signature", "the published list is not JSON");
     }
     const { version } = await authenticateReference(document, { signingKey: trust.signingKey, now: now / 1000, minVersion: referenceFloor });
+    // Another read of the list may have finished while this one was being verified. Checked here
+    // with nothing awaited before the copy is held, so an older list never takes the place of a
+    // newer one. (A check that already holds the older list is refused in `verifyAttestation`.)
+    if (version < referenceFloor) {
+      fail("reference-anti-rollback", `the list's version ${version} is below the version ${referenceFloor} this client accepted before`);
+    }
     if (version > referenceFloor) {
       referenceFloor = version;
       try {
@@ -281,12 +287,16 @@ export function createClientWithTrust(options, trust) {
         gateway,
         now: trust.now() / 1000,
         reference: held.document,
-        minReferenceVersion: referenceFloor,
+        // A function: the list is checked late in the verification, and another check of this
+        // client may have accepted a newer list by then.
+        minReferenceVersion: () => referenceFloor,
         minRevocationListTime: (product) => revocationFloors.get(product),
         // An authentic, current list is remembered and held at once, whatever it says and whatever
         // the later checks say: a list that revokes must not be replaceable by an older one.
         onRevocationList: (product, thisUpdate) => {
           raiseRevocationFloor(product, thisUpdate);
+          // Not older than the newest one seen (that was checked a moment ago, with nothing awaited
+          // since), so it may take the place of the held copy.
           const der = fetched.get(product);
           if (der && revocationLists.get(product)?.der !== der) revocationLists.set(product, { der, fetchedAt: trust.now() });
         },

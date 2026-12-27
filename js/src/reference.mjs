@@ -69,7 +69,9 @@ function rfc3339(text) {
  * version this client accepted before). Nothing of the document may be used before this returns.
  *
  * @param {unknown} document  the parsed JSON document
- * @param {{signingKey?: string, now: number, minVersion?: number}} options  `now` in seconds
+ * @param {{signingKey?: string, now: number, minVersion?: number | (() => number | undefined)}} options
+ *   `now` in seconds; `minVersion` the highest version accepted before, or a function that gives it
+ *   (called once the signature is verified)
  * @returns {Promise<{version: number, notBefore: string}>}
  */
 export async function authenticateReference(document, { signingKey = REFERENCE_SIGNING_KEY, now, minVersion }) {
@@ -107,8 +109,11 @@ export async function authenticateReference(document, { signingKey = REFERENCE_S
   if (notBefore > now * 1000) {
     stale(`the list's not_before ${doc.not_before} is after the verification time ${new Date(now * 1000).toISOString()}`);
   }
-  if (minVersion !== undefined && doc.version < minVersion) {
-    stale(`the list's version ${doc.version} is below the version ${minVersion} this client accepted before`);
+  // Asked for here, after the signature was verified, and not when the check began: another check
+  // of the same caller may have accepted a newer list in the meantime.
+  const floor = typeof minVersion === "function" ? minVersion() : minVersion;
+  if (floor !== undefined && doc.version < floor) {
+    stale(`the list's version ${doc.version} is below the version ${floor} this client accepted before`);
   }
   return { version: doc.version, notBefore: doc.not_before };
 }

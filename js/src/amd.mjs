@@ -295,8 +295,9 @@ export async function verifyHardwareReport(reportNode, chainNode, { now, roots =
  *
  * @param {Uint8Array | undefined} der  the list, DER
  * @param {Pick<VerifiedReport, "product" | "ark" | "arkKey" | "arkSerial" | "intermediateSerial">} verified
- * @param {{now: number, minThisUpdate?: number, onAuthenticList?: (thisUpdate: number) => void}} options
- *   `minThisUpdate`: the `thisUpdate` of the newest list seen before; an older list is refused.
+ * @param {{now: number, minThisUpdate?: number | (() => number | undefined), onAuthenticList?: (thisUpdate: number) => void}} options
+ *   `minThisUpdate`: the `thisUpdate` of the newest list seen before, or a function that gives it
+ *   (called once the list's signature is verified); an older list is refused.
  *   `onAuthenticList`: called once the list is authenticated, current and not older than that,
  *   before its verdict
  * @returns {Promise<{thisUpdate: number, nextUpdate: number}>}
@@ -323,9 +324,13 @@ export async function checkRevocation(der, verified, { now, minThisUpdate, onAut
   if (list.thisUpdate > now) no(`the list is not yet valid: thisUpdate ${iso(list.thisUpdate)} is after ${iso(now)}`);
   if (list.nextUpdate === null) no("the list has no nextUpdate");
   if (now >= list.nextUpdate) no(`the list is stale: nextUpdate ${iso(list.nextUpdate)} is not after ${iso(now)}`, undefined, STALE_LIST);
-  // A list from before one that was accepted earlier would hide what AMD revoked since.
-  if (minThisUpdate !== undefined && list.thisUpdate < minThisUpdate) {
-    no(`the list (thisUpdate ${iso(list.thisUpdate)}) is older than one this client accepted before (${iso(minThisUpdate)}): refusing an older list`);
+  // A list from before one that was seen earlier would hide what AMD revoked since. The newest
+  // one seen is asked for here, after the signature was verified, and not when the check began:
+  // another check of the same caller may have seen a newer list in the meantime. From this line to
+  // `onAuthenticList` nothing is awaited, so the answer cannot change in between.
+  const floor = typeof minThisUpdate === "function" ? minThisUpdate() : minThisUpdate;
+  if (floor !== undefined && list.thisUpdate < floor) {
+    no(`the list (thisUpdate ${iso(list.thisUpdate)}) is older than one this client has seen before (${iso(floor)}): refusing an older list`);
   }
   // From here on the list is AMD's, current, and not older than one seen: it counts, whatever it
   // says. A caller that remembers it does so now, before the verdict, so that a list that revokes
