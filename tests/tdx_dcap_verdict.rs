@@ -101,9 +101,23 @@ enum Nonce<'a> {
 }
 
 fn verify(node: Value, registry: &Value, with_collateral: bool, nonce: Nonce<'_>) -> String {
+    verify_relay("backend", node, registry, with_collateral, nonce)
+}
+
+fn verify_at(member: &str, value: Value, registry: &Value, capture: &Capture) -> String {
+    verify_relay(member, value, registry, true, Nonce::Of(capture))
+}
+
+fn verify_relay(
+    member: &str,
+    value: Value,
+    registry: &Value,
+    with_collateral: bool,
+    nonce: Nonce<'_>,
+) -> String {
     let mut raw: Value = serde_json::from_str(EVIDENCE).expect("SNP fixture JSON");
     raw.as_object_mut().unwrap().remove("appraisal");
-    raw["evidence"]["backend"] = node;
+    raw["evidence"][member] = value;
     let envelope = kv::parse_envelope(&raw.to_string()).expect("relay envelope");
     let mut reference: Value = serde_json::from_str(REFERENCE).expect("SNP reference JSON");
     common::add_fixture_tcb_minimum(&mut reference);
@@ -306,7 +320,121 @@ fn altered_initdata_fails_the_deployment_config() {
     assert_eq!(
         failures(&report),
         vec![
-            "FAIL deployment-config: registry rejected: tdx.mrconfigid != sha384(backend.initdata_toml)"
+            "FAIL backend-deployment-config: registry rejected: tdx.mrconfigid != sha384(backend.initdata_toml)"
+        ],
+        "{report}"
+    );
+}
+
+fn backend_deployment_lines(report: &str) -> Vec<&str> {
+    report
+        .lines()
+        .filter(|line| line.contains("deployment-config"))
+        .collect()
+}
+
+const SNP_DEPLOYMENT_PASS: &str =
+    "PASS deployment-config sha384(vm_config.initdata_toml)[..32] is HOST_DATA of the SNP report";
+
+/// The backend's InitData replaced by another document, with a `regs` member
+/// whose `mr_config_id` matches it. The quote, the event log, the statement
+/// and the relayed claims stay the capture's own.
+fn node_showing_another_document(capture: &Capture) -> Value {
+    let shown = "[data]\nrole = \"not the document this guest runs\"\n";
+    let digest = <sha2::Sha384 as sha2::Digest>::digest(shown.as_bytes());
+    let mut node = capture.node();
+    node["vm_config"]["initdata_toml"] = json!(shown);
+    node["regs"] = json!({"mr_config_id": hex::encode(digest)});
+    node
+}
+
+#[test]
+fn the_genuine_backend_document_passes_against_the_quote() {
+    let registry = registry(&A1, Some(identity(&[A1.piid], &[])));
+    let report = verify(A1.node(), &registry, true, Nonce::Of(&A1));
+    assert_eq!(
+        backend_deployment_lines(&report),
+        vec![
+            SNP_DEPLOYMENT_PASS,
+            "PASS backend-deployment-config sha384(vm_config.initdata_toml) is MRCONFIGID of the verified quote",
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn another_backend_document_with_a_matching_served_register_fails() {
+    let registry = registry(&A1, Some(identity(&[A1.piid], &[])));
+    let node = node_showing_another_document(&A1);
+    let report = verify(node, &registry, true, Nonce::Of(&A1));
+    line(&report, "PASS tdx-quote");
+    line(&report, "PASS tdx-evidence-binding");
+    line(&report, "PASS registry-match");
+    assert_eq!(
+        failures(&report),
+        vec![
+            "FAIL backend-deployment-config: registry rejected: MRCONFIGID of the verified quote != sha384(backend.initdata_toml)"
+        ],
+        "{report}"
+    );
+    assert!(
+        !report.contains("PASS backend-deployment-config"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_backend_document_without_a_verified_quote_is_never_a_pass() {
+    // No collateral: only the node's own JSON names a MRCONFIGID, so a forged
+    // pair and the genuine one look the same. Neither may read as checked.
+    let legacy = registry(&A1, None);
+    for node in [A1.node(), node_showing_another_document(&A1)] {
+        let report = verify(node, &legacy, false, Nonce::Of(&A1));
+        assert!(
+            common::only_fixed_context_binding_failure(&report),
+            "{report}"
+        );
+        assert_eq!(
+            backend_deployment_lines(&report),
+            vec![
+                SNP_DEPLOYMENT_PASS,
+                "UNVERIFIED backend-deployment-config sha384(vm_config.initdata_toml) equals the node's own \
+                 mr_config_id, and this run verified no quote that signs it",
+            ],
+            "{report}"
+        );
+    }
+    // A quote that does not verify proves no register either.
+    let pinned = registry(&A1, Some(identity(&[A1.piid], &[])));
+    let mut envelope = A1.envelope();
+    let mut quote = A1.quote();
+    quote[tdx::BODY + 520] ^= 0x01;
+    tdx::set_quote(&mut envelope, &quote);
+    let report = verify(tdx::node_from(envelope), &pinned, true, Nonce::Of(&A1));
+    line(&report, "FAIL tdx-quote");
+    assert_eq!(
+        backend_deployment_lines(&report),
+        vec![
+            SNP_DEPLOYMENT_PASS,
+            "SKIP backend-deployment-config tdx-quote-unverified",
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn a_backend_node_in_the_evidence_list_is_checked_like_any_other() {
+    // `tdx_evidence_node` also reads `evidence.attestation_evidence[]`, so the
+    // quote and the registers of such a node are checked, and its InitData too.
+    let registry = registry(&A1, Some(identity(&[A1.piid], &[])));
+    let mut node = node_showing_another_document(&A1);
+    node["tee"] = json!("tdx");
+    let report = verify_at("attestation_evidence", json!([node]), &registry, &A1);
+    line(&report, "PASS tdx-quote");
+    assert_eq!(
+        failures(&report),
+        vec![
+            "FAIL backend-deployment-config: registry rejected: MRCONFIGID of the verified quote != sha384(backend.initdata_toml)"
         ],
         "{report}"
     );

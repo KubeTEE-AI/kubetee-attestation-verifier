@@ -34,13 +34,15 @@ of a request runs both.
 | 15 | **TDX evidence binding** | the quote's `report_data` is `sha256(statement) ‖ nonce` (for `verify-backend`, the nonce the caller sent in `X-KubeTEE-Nonce`), the backend statement's `purpose` is `kubetee.attestation.v1` and it commits the keyset digest, the digests in the event log replay to RTMR0-3, and every member that repeats a signed value (relayed registers, `digest`, and in `verify-backend` also `report_data` and `epoch`) equals the quote's or the statement's | the quote from (14) |
 | 16 | **Machine identity (TDX PIID)** | the PIID in the PCK certificate of the quote from (14) matches an `active`, unrevoked entry of the selected registry record's `machine_identity`; a record without one is reported as `UNPINNED` (a FAIL with `verify-backend --require-tdx-machine-identity`) | the signed registry (Ed25519) + the quote from (14) |
 | 17 | **Backend deployment config** (`verify-backend`) | when the backend evidence carries `vm_config.initdata_toml`, its SHA-384 is `MRCONFIGID` of the quote from (14), and that is all: the content of the document is not evaluated against a policy; when it carries none, the line is `UNPROVEN backend-deployment-config` and names the `MRCONFIGID` that (4) matched | the quote from (14) |
+| 18 | **Deployment config** (`verify`) | the first 32 bytes of the SHA-384 of the served `vm_config.initdata_toml` are `HOST_DATA` of the report from (2), and the served `vm_config.host_data` is the same value; so the document shown is the one the report commits to; its content is not evaluated against a policy | the AMD report signature |
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 | 13 | **AMD revocation** | AMD's product CRL (from KDS, or `--amd-crl`) is signed by the pinned ARK, current (`thisUpdate ≤ now < nextUpdate`) and lists neither the ARK nor the intermediate (ASK or ASVK); a missing, stale or unauthenticated CRL is a FAIL | AMD root key (built into `sev`) |
 
 Rows 1 to 13 are `verify` (the gateway envelope). Rows 14 to 17, with the
 registry part of rows 4 and 12, are `verify-backend`; `verify` also runs 14 to
-16 on an envelope that relays a backend node (see
-[The relayed-node form](#the-relayed-node-form-in-verify)).
+17 on an envelope that relays a backend node (see
+[The relayed-node form](#the-relayed-node-form-in-verify)), and row 18 on
+every envelope.
 
 Every check **fails closed**: a mismatch, a malformed field, or an absent
 expected value is a FAIL, never a pass. TLS key custody is checked whenever
@@ -184,6 +186,13 @@ members; they are compared with the quote only when Intel collateral is
 present (check 15), which is the case whenever the selected record carries
 `machine_identity` or `--tdx-collateral` is given. For a backend check that
 always verifies the quote first, use `verify-backend`.
+
+The same holds for the node's InitData (check 17), which this form requires.
+`PASS backend-deployment-config` means that `vm_config.initdata_toml` hashes to
+`MRCONFIGID` of a quote that passed checks 14 and 15. Without Intel collateral
+the document can only be compared with the `mr_config_id` the node states about
+itself: a difference fails, and a match is
+`UNVERIFIED backend-deployment-config`, which leaves the verdict unchanged.
 
 When the selected registry record carries `machine_identity`, the verifier
 needs Intel collateral for the relayed quote and gets it in one of two ways.
@@ -938,7 +947,8 @@ Not checked, or checked less than you might assume:
   tested only on backend captures placed there with `--tdx-nonce`, never
   against a live envelope, and in that form the registry match reads the
   node's JSON registers (compared with the quote only when collateral is
-  present). `verify-backend` is the path tested against the live gateway.
+  present), as does the InitData check. `verify-backend` is the path tested
+  against the live gateway.
 * **End-to-end verdicts.** `verify-backend` has an end-to-end
   `VERDICT PASS backend-evidence` test on a live capture with the published
   registry, whose record pins no machine; the identity PASS is tested with
@@ -949,8 +959,9 @@ Not checked, or checked less than you might assume:
 * **GPU evidence** (`gpu`) is not verified. `verify-backend` reports it in one
   `UNVERIFIED gpu-evidence` line (`UNPROVEN gpu-evidence` when the block is
   absent) and always lists it as not proven; `verify` does not read it.
-* **The InitData content.** `verify-backend` checks at most that a presented
-  document hashes to `MRCONFIGID`; it evaluates none of its settings.
+* **The InitData content.** `verify` checks that the served document hashes to
+  `HOST_DATA` of the report, and `verify-backend` at most that a presented one
+  hashes to `MRCONFIGID` of the quote; neither evaluates its settings.
 * **Quote version 5, TD 1.5 reports, and quotes without an embedded PCK chain**
   are refused, not verified. There is no test vector for them.
 * **TCB statuses other than `UpToDate`** and **Processor CA** platforms have no

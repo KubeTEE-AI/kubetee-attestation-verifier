@@ -17,80 +17,89 @@
 //! `tee-measurements-signing-key-2026.json`; a verifier MUST check it.
 
 use crate::envelope::{SnpReport, jcs};
+use crate::tdx_dcap::VerifiedTdxQuote;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256, Sha384};
 
-/// TEE-side evidence covered by the verbatim InitData check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeploymentConfigSurface {
-    Snp,
-    TdxBackend,
-}
-
-/// Hash `vm_config.initdata_toml` exactly as served and bind it to signed
-/// hardware measurements. A backend envelope is checked whenever present;
-/// gateway-only evidence reports that only the SNP deployment was checked.
+/// Hash the gateway's `vm_config.initdata_toml` exactly as served and compare
+/// it with HOST_DATA inside the SNP report. The caller must have verified the
+/// report's AMD signature: that signature is what makes HOST_DATA a hardware
+/// measurement. The served `vm_config.host_data` is an unsigned copy; it proves
+/// nothing, and one that differs from the report is refused.
 pub fn verify_deployment_config(
     raw: &serde_json::Value,
-) -> Result<Vec<DeploymentConfigSurface>, RegistryError> {
+    report: &SnpReport,
+) -> Result<(), RegistryError> {
     let evidence = raw
         .get("evidence")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| {
             RegistryError::Rejected("deployment-config: full evidence.evidence absent".into())
         })?;
-    let mut surfaces = Vec::new();
     let vm = evidence
         .get("vm_config")
         .ok_or_else(|| absent("evidence.vm_config"))?;
-    let host_data = vm
+    let served = vm
         .get("host_data")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| absent("evidence.vm_config.host_data"))?;
     // The SNP firmware receives only the first 32 bytes of the SHA-384
     // InitData digest: a full TOML is the authoritative preimage.
     let document = verbatim(vm, "initdata_toml")?;
-    let digest = hex::encode(&Sha384::digest(document.as_bytes())[..32]);
-    if !expected_hex(host_data, 32).eq_ignore_ascii_case(&digest) {
+    if Sha384::digest(document.as_bytes())[..32] != report.host_data {
         return Err(RegistryError::Rejected(
             "snp.host_data != sha384(initdata_toml)[..32]".into(),
         ));
     }
-    surfaces.push(DeploymentConfigSurface::Snp);
-    if let Some(backend_key) = ["backend", "tdx"]
-        .into_iter()
-        .find(|key| evidence.get(*key).is_some())
-    {
-        let backend = &evidence[backend_key];
-        let vm = backend
-            .get("vm_config")
-            .ok_or_else(|| absent("backend.vm_config"))?;
-        let document = verbatim(vm, "initdata_toml")?;
-        let digest = hex::encode(Sha384::digest(document.as_bytes()));
-        let body = backend.get("regs").or_else(|| {
-            backend
-                .get("claims")
-                .and_then(|c| c.get("quote"))
-                .and_then(|q| q.get("body"))
-        });
-        let got = body
-            .and_then(|b| b.get("mr_config_id"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| absent("backend.regs.mr_config_id"))?;
-        if !expected_hex(got, 48).eq_ignore_ascii_case(&digest) {
-            return Err(RegistryError::Rejected(
-                "tdx.mrconfigid != sha384(backend.initdata_toml)".into(),
-            ));
-        }
-        surfaces.push(DeploymentConfigSurface::TdxBackend);
-    }
-    if surfaces.is_empty() {
-        return Err(absent(
-            "evidence.vm_config (full bundle, not compact inline)",
+    if !expected_hex(served, 32).eq_ignore_ascii_case(&hex::encode(report.host_data)) {
+        return Err(RegistryError::Rejected(
+            "vm_config.host_data is not snp.host_data of the report".into(),
         ));
     }
-    Ok(surfaces)
+    Ok(())
+}
+
+/// Hash a relayed TDX node's `vm_config.initdata_toml` exactly as served and
+/// compare it with MRCONFIGID of the quote that passed Intel DCAP. The node's
+/// JSON `mr_config_id` must agree as well, but it is not signed.
+pub fn verify_backend_deployment_config(
+    node: &serde_json::Value,
+    quote: &VerifiedTdxQuote,
+) -> Result<(), RegistryError> {
+    let digest = backend_initdata_digest(node)?;
+    if quote.registers.get("mrconfigid") != Some(&digest) {
+        return Err(RegistryError::Rejected(
+            "MRCONFIGID of the verified quote != sha384(backend.initdata_toml)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// SHA-384 of a relayed TDX node's InitData, after comparing it with the
+/// `mr_config_id` the node states in JSON. Whoever serves the node chooses
+/// both, so an `Ok` here is a consistency check and never a proof.
+pub(crate) fn backend_initdata_digest(node: &serde_json::Value) -> Result<String, RegistryError> {
+    let vm = node
+        .get("vm_config")
+        .ok_or_else(|| absent("backend.vm_config"))?;
+    let document = verbatim(vm, "initdata_toml")?;
+    let digest = hex::encode(Sha384::digest(document.as_bytes()));
+    let body = node.get("regs").or_else(|| {
+        node.get("claims")
+            .and_then(|c| c.get("quote"))
+            .and_then(|q| q.get("body"))
+    });
+    let got = body
+        .and_then(|b| b.get("mr_config_id"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| absent("backend.regs.mr_config_id"))?;
+    if !expected_hex(got, 48).eq_ignore_ascii_case(&digest) {
+        return Err(RegistryError::Rejected(
+            "tdx.mrconfigid != sha384(backend.initdata_toml)".into(),
+        ));
+    }
+    Ok(digest)
 }
 
 fn absent(field: &str) -> RegistryError {
