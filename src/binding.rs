@@ -5,7 +5,7 @@
 //! evidence key; the possession proof signs the quote-bound `report_data`
 //! under that key (zero-operator trust).
 
-use crate::envelope::{Bindings, Envelope, Keyset, jcs, sha256_hex};
+use crate::envelope::{Bindings, Envelope, KeyPossession, Keyset, jcs, sha256_hex};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha384};
 
@@ -239,6 +239,28 @@ fn verify_binding_v2_inner(
         )));
     }
 
+    verify_statement_v2(
+        served_statement,
+        served_digest,
+        &env.nonce,
+        &env.snp.report_data,
+    )?;
+
+    cross_check_quote_report_data(env)?;
+
+    Ok(computed_digest)
+}
+
+/// The part of the v2 binding that needs no keyset document: the statement is
+/// the JCS form of `served_digest`, `nonce`, the per-boot key it names and the
+/// context for that digest, and `report_data` is derived from exactly these.
+/// `nonce` is the nonce the evidence has to be minted for.
+pub(crate) fn verify_statement_v2(
+    served_statement: &str,
+    served_digest: &str,
+    nonce: &str,
+    report_data: &[u8; 64],
+) -> Result<(), BindingError> {
     // Parse the served statement (JCS JSON) and re-derive it.
     let v: serde_json::Value = serde_json::from_str(served_statement)
         .map_err(|e| BindingError::Mismatch(format!("v2 statement is not JSON: {e}")))?;
@@ -252,7 +274,7 @@ fn verify_binding_v2_inner(
         .get("context")
         .and_then(|x| x.as_str())
         .ok_or_else(|| BindingError::Mismatch("v2 statement missing context".to_string()))?;
-    let expected_context = format!("llm.kubetee.ai/tls-possession/{computed_digest}");
+    let expected_context = format!("llm.kubetee.ai/tls-possession/{served_digest}");
     if context != expected_context {
         return Err(BindingError::Mismatch(format!(
             "v2 context must be {expected_context:?}, got {context:?}"
@@ -262,33 +284,29 @@ fn verify_binding_v2_inner(
         .get("nonce")
         .and_then(|x| x.as_str())
         .ok_or_else(|| BindingError::Mismatch("v2 statement missing nonce".to_string()))?;
-    if normalize_nonce(stmt_nonce)? != normalize_nonce(&env.nonce)? {
+    if normalize_nonce(stmt_nonce)? != normalize_nonce(nonce)? {
         return Err(BindingError::Mismatch(
             "v2 statement nonce != envelope nonce".to_string(),
         ));
     }
 
-    let computed_statement =
-        report_data_statement_v2(served_digest, &env.nonce, pkix_b64, context)?;
-    if computed_statement != *served_statement {
+    let computed_statement = report_data_statement_v2(served_digest, nonce, pkix_b64, context)?;
+    if computed_statement != served_statement {
         return Err(BindingError::Mismatch(format!(
             "v2 report_data_statement mismatch:\n  computed {computed_statement}\n  served   {served_statement}"
         )));
     }
 
     let pkix = decode_pkix_pubkey(pkix_b64)?;
-    let nonce = normalize_nonce(&env.nonce)?;
+    let nonce = normalize_nonce(nonce)?;
     let expected_rd = report_data_v2(&pkix, &bytes_from_hex32(&nonce)?, context)?;
-    if expected_rd != env.snp.report_data {
+    if expected_rd != *report_data {
         return Err(BindingError::Mismatch(
             "v2 report_data != SHA-384(tag||framed(pkix)||framed(nonce)||framed(context))||16-zeros"
                 .to_string(),
         ));
     }
-
-    cross_check_quote_report_data(env)?;
-
-    Ok(computed_digest)
+    Ok(())
 }
 
 /// `evidence.quote_report_data` cross-check (fail closed): present-and-empty
@@ -374,9 +392,21 @@ pub fn verify_spki_pin(
 /// Fail-closed: a missing proof, a mislabelled `input`/`alg`, a bad encoding,
 /// or a signature under any other key is an error.
 pub fn verify_key_possession(env: &Envelope) -> Result<(), BindingError> {
-    let kp = env
-        .key_possession
-        .as_ref()
+    verify_possession_proof(
+        env.key_possession.as_ref(),
+        &env.bindings.report_data_statement,
+        &env.snp.report_data,
+    )
+}
+
+/// [`verify_key_possession`] over the proof, the statement that names the
+/// bound key, and the quote's `report_data`.
+pub(crate) fn verify_possession_proof(
+    proof: Option<&KeyPossession>,
+    served: &str,
+    report_data: &[u8; 64],
+) -> Result<(), BindingError> {
+    let kp = proof
         .ok_or_else(|| BindingError::KeyPossession("envelope has no key_possession".to_string()))?;
     if kp.input != POSSESSION_INPUT {
         return Err(BindingError::KeyPossession(format!(
@@ -392,7 +422,6 @@ pub fn verify_key_possession(env: &Envelope) -> Result<(), BindingError> {
     }
 
     // The bound key: the per-boot key the v2 statement commits.
-    let served = &env.bindings.report_data_statement;
     let v: serde_json::Value = serde_json::from_str(served)
         .map_err(|e| BindingError::KeyPossession(format!("v2 statement is not JSON: {e}")))?;
     let pkix_b64 = v
@@ -414,7 +443,7 @@ pub fn verify_key_possession(env: &Envelope) -> Result<(), BindingError> {
     let vk = VerifyingKey::from_public_key_der(&pkix)
         .map_err(|e| BindingError::KeyPossession(format!("v2 bound key (SPKI): {e}")))?;
     let signature = parse_p256_signature(&sig)?;
-    vk.verify(&env.snp.report_data, &signature)
+    vk.verify(report_data, &signature)
         .map_err(|_| BindingError::KeyPossession("signature does not verify".to_string()))
 }
 
@@ -428,7 +457,15 @@ pub fn verify_tls_key_is_bound_key(
     env: &Envelope,
     leaf: &x509_cert::Certificate,
 ) -> Result<(), BindingError> {
-    let statement: serde_json::Value = serde_json::from_str(&env.bindings.report_data_statement)
+    verify_leaf_is_bound_key(&env.bindings.report_data_statement, leaf)
+}
+
+/// [`verify_tls_key_is_bound_key`] over the statement that names the key.
+pub(crate) fn verify_leaf_is_bound_key(
+    served: &str,
+    leaf: &x509_cert::Certificate,
+) -> Result<(), BindingError> {
+    let statement: serde_json::Value = serde_json::from_str(served)
         .map_err(|e| BindingError::TlsKeyCustody(format!("v2 statement is not JSON: {e}")))?;
     let pkix_b64 = statement
         .get("pkix_pubkey_b64url")

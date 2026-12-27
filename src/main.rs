@@ -170,8 +170,9 @@ enum Cmd {
     /// usage or input error.
     VerifyBackend {
         /// File holding the `X-KubeTEE-Backend-Evidence` header value
-        /// (base64url JSON, as served). The decoded JSON object and the whole
-        /// header line are accepted too.
+        /// (base64url JSON, as served). The decoded JSON object, the whole
+        /// header line and the saved response headers (`curl -D FILE`) are
+        /// accepted too; in the headers the value may come in parts.
         #[arg(long)]
         backend_evidence: PathBuf,
         /// The nonce you sent in `X-KubeTEE-Nonce` with that request (64 hex
@@ -221,6 +222,49 @@ enum Cmd {
         /// not proven and the exit code is 3.
         #[arg(long)]
         require_tdx_machine_identity: bool,
+        /// Deterministic RFC 3339 verification time. Defaults to wall-clock UTC.
+        #[arg(long)]
+        now_iso: Option<String>,
+    },
+    /// Verify the gateway's own evidence as it came back in the headers of an
+    /// answer to a request with `X-KubeTEE-Nonce`: in one
+    /// `X-KubeTEE-Attestation-SNP` value (the default), or in the short values
+    /// of `X-KubeTEE-Evidence-Format: compact`. Both get the same checks.
+    ///
+    /// The headers carry neither the keyset nor the deployment configuration,
+    /// so the verdict names both as not proven; for a complete check of the
+    /// gateway use `verify`. The exit codes are those of `verify-backend`.
+    VerifyHeaders {
+        /// File with the response headers, as `curl -D FILE` writes them.
+        /// Text after the headers (`curl -i`) is refused.
+        #[arg(long)]
+        headers: PathBuf,
+        /// The nonce you sent in `X-KubeTEE-Nonce` with that request (64 hex
+        /// characters). Take it from your own request, not from the response.
+        #[arg(long)]
+        nonce: String,
+        /// Path to the signed SNP reference (`tee-measurements.json`).
+        #[arg(long)]
+        reference: PathBuf,
+        /// Monotonic floor: the highest reference `version` this verifier has
+        /// ever accepted (persist it across checks).
+        #[arg(long)]
+        min_reference_version: Option<u64>,
+        /// Pinned measurements signing key (base64url, 32 bytes). Default:
+        /// the built-in pinned key. This command has no unsigned mode.
+        #[arg(long)]
+        signing_key: Option<String>,
+        /// The TLS leaf (DER or PEM) of the connection the answer came over.
+        /// Its key must be the per-boot key the report binds. Without it the
+        /// verdict names "TLS key custody" as not proven.
+        #[arg(long)]
+        tls_leaf: Option<PathBuf>,
+        /// AMD signing keys to accept, as for `verify`.
+        #[arg(long = "accept-signing-key", value_enum, value_delimiter = ',', default_values_t = [SigningKeyArg::Vcek])]
+        accept_signing_key: Vec<SigningKeyArg>,
+        /// AMD product CRL file for offline use, as for `verify`.
+        #[arg(long)]
+        amd_crl: Option<PathBuf>,
         /// Deterministic RFC 3339 verification time. Defaults to wall-clock UTC.
         #[arg(long)]
         now_iso: Option<String>,
@@ -329,10 +373,7 @@ fn main() {
                     std::process::exit(2);
                 });
             let env = parse_or_exit(&raw.to_string());
-            let accepted = kv::AcceptedSigningKeys {
-                vcek: accept_signing_key.contains(&SigningKeyArg::Vcek),
-                vlek: accept_signing_key.contains(&SigningKeyArg::Vlek),
-            };
+            let accepted = accepted_signing_keys(&accept_signing_key);
             let report_key = kv::report_signing_key(&env.snp).ok();
 
             // (1) Chain: explicit PEMs > AMD KDS > the envelope's own cert_chain
@@ -386,12 +427,7 @@ fn main() {
                 .collect();
             let hist: Vec<&serde_json::Value> =
                 registry_doc.iter().chain(revision_docs.iter()).collect();
-            let tls_leaf_der = tls_leaf.as_ref().map(|path| {
-                read_leaf(path).unwrap_or_else(|| {
-                    eprintln!("cannot read TLS leaf {}", path.display());
-                    std::process::exit(2);
-                })
-            });
+            let tls_leaf_der = tls_leaf.as_ref().map(read_leaf_or_exit);
             let ear_jwks_doc = ear_jwks.map(|path| {
                 let text = read(&path);
                 serde_json::from_str(&text).unwrap_or_else(|e| {
@@ -473,29 +509,7 @@ fn main() {
             // CRL that cannot be obtained makes amd-revocation FAIL (never a
             // skip). The CRL is the product's, for the report's key type; the
             // verifier then requires its issuer to be the pinned ARK.
-            let crl_bytes: Result<Vec<u8>, String> = match &amd_crl {
-                Some(path) => std::fs::read(path)
-                    .map_err(|e| format!("cannot read --amd-crl {}: {e}", path.display()))
-                    .and_then(|bytes| {
-                        kv::revocation::crl_der_from_file_bytes(&bytes)
-                            .map_err(|e| format!("--amd-crl {}: {e}", path.display()))
-                    }),
-                None => match report_key {
-                    Some(key) if accepted.accepts(key) => kv::kds_product(
-                        env.snp.cpuid_fam_id.unwrap_or(0),
-                        env.snp.cpuid_mod_id.unwrap_or(0),
-                    )
-                    .map_err(|e| e.to_string())
-                    .and_then(|product| {
-                        kv::kds::fetch_crl(key, product).map_err(|e| {
-                            format!(
-                                "AMD KDS CRL fetch failed ({e}); supply --amd-crl FILE for offline use"
-                            )
-                        })
-                    }),
-                    _ => Err("not fetched: the report's signing key is not accepted".to_string()),
-                },
-            };
+            let crl_bytes = amd_crl_bytes(amd_crl.as_ref(), &env.snp, accepted);
             let amd_crl_input = match &crl_bytes {
                 Ok(der) => kv::AmdCrlInput::Der(der),
                 Err(reason) => kv::AmdCrlInput::Unavailable(reason),
@@ -531,6 +545,48 @@ fn main() {
             let verdict = kv::verify(&input);
             println!("{}", verdict.report());
             std::process::exit(if verdict.pass { 0 } else { 1 });
+        }
+        Cmd::VerifyHeaders {
+            headers,
+            nonce,
+            reference,
+            min_reference_version,
+            signing_key,
+            tls_leaf,
+            accept_signing_key,
+            amd_crl,
+            now_iso,
+        } => {
+            let evidence = kv::read_gateway_evidence(&read(&headers)).unwrap_or_else(|e| {
+                eprintln!("{}: {e}", headers.display());
+                std::process::exit(2);
+            });
+            let reference_doc: serde_json::Value = serde_json::from_str(&read(&reference))
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot parse reference {}: {e}", reference.display());
+                    std::process::exit(2);
+                });
+            let leaf_der = tls_leaf.as_ref().map(read_leaf_or_exit);
+            let accepted = accepted_signing_keys(&accept_signing_key);
+            let crl_bytes = amd_crl_bytes(amd_crl.as_ref(), &evidence.snp, accepted);
+            let verdict = kv::verify_gateway_evidence(&kv::GatewayEvidenceInput {
+                evidence: &evidence,
+                nonce_hex: &nonce,
+                accepted_signing_keys: accepted,
+                amd_crl: match &crl_bytes {
+                    Ok(der) => kv::AmdCrlInput::Der(der),
+                    Err(reason) => kv::AmdCrlInput::Unavailable(reason),
+                },
+                reference: &reference_doc,
+                signing_key_b64url: signing_key
+                    .as_deref()
+                    .unwrap_or(kv::registry::DEFAULT_SIGNING_KEY_B64URL),
+                min_reference_version,
+                tls_leaf_der: leaf_der.as_deref(),
+                now_iso: now_iso.as_deref(),
+            });
+            println!("{}", verdict.report());
+            std::process::exit(verdict.exit_code());
         }
         Cmd::VerifyBackend {
             backend_evidence,
@@ -614,6 +670,36 @@ fn main() {
     }
 }
 
+/// The AMD product CRL for the report's key type: the operator's file, else
+/// AMD KDS. The error is the reason `amd-revocation` then fails with.
+fn amd_crl_bytes(
+    path: Option<&PathBuf>,
+    report: &kv::SnpReport,
+    accepted: kv::AcceptedSigningKeys,
+) -> Result<Vec<u8>, String> {
+    match path {
+        Some(path) => std::fs::read(path)
+            .map_err(|e| format!("cannot read --amd-crl {}: {e}", path.display()))
+            .and_then(|bytes| {
+                kv::revocation::crl_der_from_file_bytes(&bytes)
+                    .map_err(|e| format!("--amd-crl {}: {e}", path.display()))
+            }),
+        None => match kv::report_signing_key(report).ok() {
+            Some(key) if accepted.accepts(key) => kv::kds_product(
+                report.cpuid_fam_id.unwrap_or(0),
+                report.cpuid_mod_id.unwrap_or(0),
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|product| {
+                kv::kds::fetch_crl(key, product).map_err(|e| {
+                    format!("AMD KDS CRL fetch failed ({e}); supply --amd-crl FILE for offline use")
+                })
+            }),
+            _ => Err("not fetched: the report's signing key is not accepted".to_string()),
+        },
+    }
+}
+
 /// The accepted Intel TCB statuses: `UpToDate`, plus each status the caller
 /// named. An unknown status, or `Revoked`, is a usage error.
 fn tdx_quote_policy(extra: &[String]) -> kv::tdx_dcap::TdxQuotePolicy {
@@ -680,6 +766,20 @@ fn parse_or_exit(doc: &str) -> kv::Envelope {
             std::process::exit(2);
         }
     }
+}
+
+fn accepted_signing_keys(accept: &[SigningKeyArg]) -> kv::AcceptedSigningKeys {
+    kv::AcceptedSigningKeys {
+        vcek: accept.contains(&SigningKeyArg::Vcek),
+        vlek: accept.contains(&SigningKeyArg::Vlek),
+    }
+}
+
+fn read_leaf_or_exit(path: &PathBuf) -> Vec<u8> {
+    read_leaf(path).unwrap_or_else(|| {
+        eprintln!("cannot read TLS leaf {}", path.display());
+        std::process::exit(2);
+    })
 }
 
 fn read_leaf(path: &PathBuf) -> Option<Vec<u8>> {
