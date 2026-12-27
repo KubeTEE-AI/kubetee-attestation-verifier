@@ -1189,17 +1189,19 @@ test("an answer that is not a stream does not look like an empty stream", async 
 });
 
 test("a body in very many small pieces is read, or refused as any other body", async () => {
-  const inPieces = (count, headers) =>
-    new Response(
-      new ReadableStream({
-        start(controller) {
-          const one = Uint8Array.of(0x20);
-          for (let i = 0; i < count; i++) controller.enqueue(one);
-          controller.close();
-        },
-      }),
-      { status: 200, headers },
-    );
+  // One piece for each read: a stream that queues them all at once is slow in itself on some
+  // versions of Node, which says nothing about the library.
+  const inPieces = (count, headers) => {
+    let sent = 0;
+    const one = Uint8Array.of(0x20);
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (sent++ < count) controller.enqueue(one);
+        else controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers });
+  };
   // An attestation answer, a chat answer that claims to be a document, and a plain one.
   let client = clientFor(world, { fetch: async () => inPieces(200_000, {}) });
   await refused(client.verify(), "envelope");

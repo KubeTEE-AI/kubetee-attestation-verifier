@@ -491,10 +491,12 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
           events.push(`data: ${JSON.stringify({ t: "data", d: await sealer.seal(whole.subarray(at, at + 37), false) })}\n\n`);
         }
         events.push(`data: ${JSON.stringify({ t: "end", d: await sealer.seal(new Uint8Array(0), true) })}\n\n`);
+        // One event for each read, as a connection delivers them.
+        let next = 0;
         const stream = new ReadableStream({
-          start(controller) {
-            for (const event of events) controller.enqueue(utf8(event));
-            controller.close();
+          pull(controller) {
+            if (next < events.length) controller.enqueue(utf8(events[next++]));
+            else controller.close();
           },
         });
         return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", ...clear } });
