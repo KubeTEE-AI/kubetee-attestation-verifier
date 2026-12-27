@@ -17,7 +17,7 @@ which sits between the browser and the gateway, relays ciphertext only.
   plain.
 
 Plain ES modules with JSDoc types, WebCrypto only, no dependency, no build step.
-About 2,900 lines in 12 files: 138 KB as source, 40 KB compressed (28 KB
+About 3,000 lines in 12 files: 144 KB as source, 42 KB compressed (29 KB
 without the comments).
 
 **What this is not.** It is client-to-gateway encryption. The gateway decrypts
