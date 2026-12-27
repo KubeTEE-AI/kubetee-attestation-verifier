@@ -239,9 +239,10 @@ Stated here so that nobody assumes it:
    - **The published list of reference values has no expiry date at all.** Any
      version the publisher ever signed is accepted on a first visit, however old
      (the Rust verifier has the same property). An older version can name a
-     release that was withdrawn since, or a machine that was revoked since, and
-     the oldest versions do not name the machines at all: `verify()` and every
-     answer then say `machineIdentity: "unpinned"`.
+     release that was withdrawn since, or a machine that was revoked since. A
+     signed version that does not name the machines at all is accepted too:
+     `verify()` and every answer then say `machineIdentity: "unpinned"`, and an
+     application that expects pinned machines should refuse to go on.
 
    A server that passes the public sources through itself can use that window.
    Let the browser read both sources directly (the default) to close it, and
