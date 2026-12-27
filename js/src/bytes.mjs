@@ -28,6 +28,35 @@ export function concat(...parts) {
   return out;
 }
 
+/**
+ * Gathers a body that arrives in pieces into one array. The pieces are copied as they come and
+ * not kept: a body that arrives one byte at a time costs its size, not one object for each piece,
+ * and their number is not limited by how many arguments a function call takes.
+ */
+export class ByteCollector {
+  constructor() {
+    this.buffer = new Uint8Array(4096);
+    this.length = 0;
+  }
+
+  /** @param {Uint8Array} part */
+  push(part) {
+    const needed = this.length + part.length;
+    if (needed > this.buffer.length) {
+      const grown = new Uint8Array(Math.max(needed, this.buffer.length * 2));
+      grown.set(this.buffer.subarray(0, this.length));
+      this.buffer = grown;
+    }
+    this.buffer.set(part, this.length);
+    this.length = needed;
+  }
+
+  /** @returns {Uint8Array} what was gathered, in an array of exactly its size */
+  bytes() {
+    return this.buffer.slice(0, this.length);
+  }
+}
+
 /** @param {Uint8Array} a @param {Uint8Array} b @returns {boolean} */
 export function equal(a, b) {
   if (a.length !== b.length) return false;

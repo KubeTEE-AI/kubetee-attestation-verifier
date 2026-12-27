@@ -17,7 +17,7 @@ which sits between the browser and the gateway, relays ciphertext only.
   plain.
 
 Plain ES modules with JSDoc types, WebCrypto only, no dependency, no build step.
-About 3,100 lines in 12 files: 150 KB as source, 44 KB compressed (29 KB
+About 3,300 lines in 12 files: 158 KB as source, 46 KB compressed (30 KB
 without the comments).
 
 **What this is not.** It is client-to-gateway encryption. The gateway decrypts
@@ -45,13 +45,21 @@ try {
     model: "<a model of the gateway>",
     messages: [{ role: "user", content: "Hello" }],
   });
-  if (answer.ok) console.log((await answer.json()).choices[0].message.content);
-  else console.log("the gateway refused:", answer.status, await answer.text());
+  if (answer.ok) {
+    console.log((await answer.json()).choices[0].message.content);
+    console.log("answered by", answer.modelGroup);   // the model that answered: compare it with the one you asked for
+  } else console.log("the gateway refused:", answer.status, await answer.text());
 
   // A stream: each event is decrypted as it arrives.
   const stream = await kubetee.chat({ model: "<a model of the gateway>", stream: true, messages: [/* ... */] });
-  for await (const event of stream.events()) {
-    render(JSON.parse(event).choices[0]?.delta?.content ?? "");
+  if (!stream.stream) {
+    // The gateway answered with an error and not with a stream (a wrong API key, an unknown model).
+    console.log("the gateway refused:", stream.status, await stream.text());
+  } else {
+    console.log("answered by", stream.modelGroup);
+    for await (const event of stream.events()) {
+      render(JSON.parse(event).choices[0]?.delta?.content ?? "");
+    }
   }
 } catch (error) {
   if (error instanceof KubeTeeE2eeError) {
@@ -68,9 +76,13 @@ values), for an application that wants to show it.
 
 An answer of the gateway is returned, errors included: a wrong API key gives
 `answer.status === 401`, decrypted, not an exception. An exception means there is
-no authenticated answer. For a stream that was cut, between two events or in the
-middle of one, `events()` gives what arrived and then throws `stream-cut`: what
-arrived is authentic, the answer is incomplete.
+no authenticated answer. The gateway answers a stream request that it refuses
+with a document, not with a stream: `answer.stream` is then `false`, and
+`events()` throws `not-a-stream` so that the refusal does not look like an empty
+answer; `text()` and `json()` still give the gateway's error. For a stream that
+was cut, between two events or in the middle of one, `events()` gives what
+arrived and then throws `stream-cut`: what arrived is authentic, the answer is
+incomplete.
 
 `chat(payload, { signal })` takes an `AbortSignal`; it stops every call the
 library makes for that request, the two public sources included. Several
@@ -79,9 +91,15 @@ published list or an older AMD revocation list than another check of the same
 client has seen in the meantime is refused.
 
 `answer.modelGroup` is the model that answered, from the encrypted part of the
-answer. Compare it with the model you asked for: the API key your server adds
-has settings of its own, and a model alias on that key can send a model name to
-another model.
+answer. The library does not compare it with the model you asked for, because
+some model names are routers that answer with another model by design
+(`kubetee/auto-tee`). Compare it yourself where it matters: the API key your
+server adds has settings of its own, and a model alias on that key can send a
+model name to another model.
+
+`answer.machineIdentity` is `"pinned"` when the published list that admitted the
+answering instance names the processors that may serve, and `"unpinned"` when
+that list does not; `verify()` returns the same value.
 
 Options of `createClient`:
 
@@ -92,7 +110,7 @@ Options of `createClient`:
 | `headers` | Extra request headers, anything `new Headers()` takes or a function that returns it (your session; or `Authorization` when the page calls the gateway directly with the user's own key). They travel in clear. `Content-Type` and `X-KubeTEE-E2EE-Nonce` are the library's own, in any spelling. |
 | `fetch` | Used for the calls to `endpoint`. |
 | `publicFetch` | Used for the two public sources: `https://kubetee.ai/.well-known/tee-measurements.json` and AMD's revocation list at `https://kdsintf.amd.com/vcek/v1/<product>/crl`. Browsers may read both directly. Both are signed, so they may also go through your server: a server that withholds them stops the client, and the most it can do otherwise is serve an older copy that is still valid. |
-| `storage` | For example `localStorage`: keeps, between visits, the highest accepted version of the reference values and the time of the newest AMD revocation list accepted. |
+| `storage` | For example `localStorage`: keeps, between visits and between the tabs of the application, the highest accepted version of the reference values and the time of the newest AMD revocation list accepted. It is read again at every use, and a value in it is never lowered. |
 
 There is no option that changes the AMD roots or the key that signs the
 reference values.
@@ -150,14 +168,14 @@ names are the values of `error.check`.
 
 | Check | What must hold |
 |---|---|
-| `nonce` | The envelope and its binding statement carry the nonce this page made for this call. A 409 answer is checked against the nonce of that very request. |
+| `nonce` | The envelope and its binding statement carry the nonce this page made for this call. A 409 answer is checked against the nonce of that very request. An envelope that arrives more than an hour after its nonce was made is not used. |
 | `protocol-label`, `request-binding` | `kubetee.attestation.v2` only. The SHA-256 of the canonical (RFC 8785) served keyset is the digest the bindings and the statement name; the statement is the canonical form of exactly its five values; the report data derived from the bound key, the nonce and that digest equals `REPORT_DATA` **inside the signed report**. |
 | `amd-signing-key` | The report is signed by a VCEK (no VLEK, no masked key, no reserved bits). |
 | `amd-root` | The served ARK is, byte for byte, AMD's Milan or Genoa root fixed in [`src/amd-roots.mjs`](src/amd-roots.mjs). |
 | `amd-chain` | ARK, ASK and VCEK, exactly one each; `SEV-<product>` and `SEV-VCEK`; each within its validity; RSA-PSS SHA-384 signatures ARK→ARK, ARK→ASK, ASK→VCEK; the report's processor is the root's. An envelope without the certificates fails here (`error.code === "no_certificates"`); a gateway instance can lack them in its first minutes, so the client asks again twice, with a new nonce each time, and never goes on without them. |
 | `vcek-binding` | The VCEK names this chip (`hwID`) and this reported firmware (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`). |
 | `report-signature` | ECDSA P-384 over the report's signed bytes, rebuilt from the served fields, under the key read from the `SubjectPublicKeyInfo` of the VCEK that passed the chain check. |
-| `amd-revocation` | AMD's revocation list for the product: signed by the pinned root, current, not older than a list this client accepted before, and not listing the root or the ASK. No list, no pass. A revocation is final: the client does not ask for another list. |
+| `amd-revocation` | AMD's revocation list for the product: signed by the pinned root, current at the time it arrived, not older than a list this client accepted before, and not listing the root or the ASK. No list, no pass. A revocation is final: the client does not ask for another list. |
 | `reference-signature` | The published list is signed (Ed25519, RFC 8785) by the publisher key fixed in [`src/reference.mjs`](src/reference.mjs). |
 | `reference-anti-rollback` | The list is `kubetee.tee-measurements/2`, `active`, not dated in the future, and not older than a version this client accepted before. |
 | `reference-measurement` | The launch measurement and `HOST_DATA` of the report are exactly one entry of the signed `release_measurements` list (the whole list must be well formed), with the published report version. |
@@ -174,13 +192,25 @@ one the request was encrypted to; a stream must end with its end event
 (`stream-cut`); anything that is not an encrypted answer is not shown as the
 gateway's answer (`plain-answer`, `refused`); one request accepts at most five
 new keys (`key-limit`) and waits at most twice for a busy gateway, so one call
-sends at most eight request documents, each with a content key of its own.
+sends at most eight request documents, each with a content key of its own. A
+refusal that is not encrypted is not authenticated: of it, the library takes one
+of the format's nine codes (`error.code`) and nothing else, so no text of the
+relay reaches an error message.
+
+**How long a key is used.** For one hour, counted from the moment the page made
+the nonce of its attestation, and checked before every request document, a
+second attempt included. A key is dropped earlier when this client, or another
+tab on the same `storage`, accepts a newer published list or a newer AMD
+revocation list than the ones the key was verified under: the newer list may
+revoke the key's machine, release or certificate chain, so the instance is
+attested again under it. The page learns of a newer list when it reads one, at
+most every ten minutes for the published list and every hour for AMD's, and
+only while it makes attestation checks.
 
 Stricter than the Rust verifier: only Milan and Genoa roots are pinned (a Turin
 report could not pass the firmware minimum anyway); report versions 3 to 5 only;
-the certificate chain must be labelled; issuer names must chain; the init data
-is compared with the field inside the signed report itself; key possession and
-the published list are always required.
+the certificate chain must be labelled; issuer names must chain; key possession
+and the published list are always required.
 
 ## What a browser cannot check
 
@@ -202,24 +232,35 @@ Stated here so that nobody assumes it:
    The token is ignored, present or not.
 4. **Rollback of the reference values and of AMD's revocation list between
    visits**, unless `storage` is given. Within one page load an older signed
-   list of either kind is refused. On a first visit, nothing can tell a
-   revocation list that AMD has since replaced from the newest one, as long as
-   the older one is within its own validity (AMD's lists run about six weeks):
-   a server that passes the public sources through itself can use that window.
-   Let the browser read both sources directly (the default) to close it.
+   list of either kind is refused. On a first visit, nothing can tell an older
+   signed list from the newest one:
+   - AMD's revocation list is accepted as long as it is within its own validity
+     (AMD's lists run about six weeks).
+   - **The published list of reference values has no expiry date at all.** Any
+     version the publisher ever signed is accepted on a first visit, however old
+     (the Rust verifier has the same property). An older version can name a
+     release that was withdrawn since, or a machine that was revoked since, and
+     the oldest versions do not name the machines at all: `verify()` and every
+     answer then say `machineIdentity: "unpinned"`.
+
+   A server that passes the public sources through itself can use that window.
+   Let the browser read both sources directly (the default) to close it, and
+   give the client a `storage` so that a later visit refuses anything older
+   than what an earlier one accepted.
 5. **The time.** Validity periods are checked against the device's clock.
 6. **The backend that serves the model** (the Intel TDX evidence checked by
    `verify-backend`) is out of scope: this library verifies the gateway.
 
 Also: X25519 is not post-quantum; a gateway key lives as long as one gateway
-container, and this library attests an instance again after an hour.
+container, and this library attests an instance again after an hour, or
+earlier when it accepts a newer list (see "How long a key is used").
 
 ## Tests
 
 No install step: Node's own test runner, and the Chrome that is on the machine.
 
 ```bash
-cd js && node --test test/*.test.mjs      # about 3 s
+cd js && node --test test/*.test.mjs      # about 10 s
 node js/test/browser/run.mjs              # the same code in headless Chrome
 ```
 

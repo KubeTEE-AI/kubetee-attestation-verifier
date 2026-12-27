@@ -1135,3 +1135,85 @@ test("the public entry point has no trust option, and refuses the synthetic gate
   assert.throws(() => createClient({ gateway: "llm.kubetee.ai", endpoint: "https://app.example/api?x=1" }), /endpoint/);
   assert.equal(createClient({ gateway: "llm.kubetee.ai" }).gateway, "llm.kubetee.ai");
 });
+
+test("the time in a stale refusal is read as the gateway writes it, and from nothing else", async () => {
+  const refusal = (server_time) => async (url, init) =>
+    isChat(url, init) ? json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_stale" }, server_time }, 400) : null;
+  const timeOf = async (server_time) =>
+    (await refused(clientFor(world, { fetch: inTheMiddle(world, { request: refusal(server_time) }) }).chat(ask()), "refused", /clock/)).serverTime;
+  assert.equal(await timeOf(String(NOW)), NOW); // the gateway's form
+  assert.equal(await timeOf(NOW), NOW);
+  for (const other of ["soon", "1e9", "-5", " 1798000000", "17980000000000000000000", 1.5, -1, null, {}, [NOW], true]) {
+    assert.equal(await timeOf(other), undefined, JSON.stringify(other));
+  }
+});
+
+test("a code the relay makes up is not copied into the error", async () => {
+  const made = (code) => async (url, init) => (isChat(url, init) ? json({ error: { type: "kubetee_e2ee_error", code } }, 400) : null);
+  for (const code of ["<img src=x onerror=alert(1)>", "constructor", "__proto__", "toString", "kubetee_e2ee_made_up", "KUBETEE_E2EE_REPLAY"]) {
+    const client = clientFor(world, { fetch: inTheMiddle(world, { request: made(code) }) });
+    const error = await refused(client.chat(ask()), "refused", /does not know/);
+    assert.equal(error.code, undefined, code);
+    assert.ok(!error.message.includes(code) && !error.reason.includes(code), `the text of the relay is in the error: ${error.message}`);
+    assert.ok(!/native code|function/.test(error.message), error.message);
+    assert.equal(error.status, 400);
+  }
+  // A code of the format keeps its own text.
+  const client = clientFor(world, { fetch: inTheMiddle(world, { request: made("kubetee_e2ee_too_large") }) });
+  assert.equal((await refused(client.chat(ask()), "refused", /too large/)).code, "kubetee_e2ee_too_large");
+});
+
+test("an answer that is not a stream does not look like an empty stream", async () => {
+  // The relay sends no API key: the gateway's answer to a stream request is an encrypted 401 document.
+  const client = clientFor(world, { headers: {} });
+  const answer = await client.chat(ask(SECRET, { stream: true }));
+  assert.equal(answer.status, 401);
+  assert.equal(answer.stream, false);
+  let error;
+  assert.throws(
+    () => answer.events(),
+    (thrown) => {
+      error = thrown;
+      return thrown instanceof KubeTeeE2eeError;
+    },
+  );
+  assert.equal(error.check, "not-a-stream");
+  assert.equal(error.status, 401);
+  // Asking for the events does not use the body up: the gateway's error can still be read.
+  assert.equal((await answer.json()).error.code, "401");
+  // A stream gives its events as before.
+  const stream = await clientFor(world).chat(ask("one two", { stream: true }));
+  const events = [];
+  for await (const event of stream.events()) events.push(JSON.parse(event).choices[0].delta.content);
+  assert.equal(events.join(""), "echo: one two");
+});
+
+test("a body in very many small pieces is read, or refused as any other body", async () => {
+  const inPieces = (count, headers) =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          const one = Uint8Array.of(0x20);
+          for (let i = 0; i < count; i++) controller.enqueue(one);
+          controller.close();
+        },
+      }),
+      { status: 200, headers },
+    );
+  // An attestation answer, a chat answer that claims to be a document, and a plain one.
+  let client = clientFor(world, { fetch: async () => inPieces(200_000, {}) });
+  await refused(client.verify(), "envelope");
+  client = clientFor(world, {
+    fetch: inTheMiddle(world, { request: async (url, init) => (isChat(url, init) ? inPieces(200_000, { "content-type": "application/kubetee-e2ee+json" }) : null) }),
+  });
+  await refused(client.chat(ask()), "response");
+  client = clientFor(world, { fetch: inTheMiddle(world, { request: async (url, init) => (isChat(url, init) ? inPieces(200_000, {}) : null) }) });
+  await refused(client.chat(ask()), "plain-answer");
+});
+
+test("a genuine answer of more records than a function call takes arguments is read whole", async () => {
+  const words = 105_000;
+  const stream = await clientFor(world).chat(ask(Array(words).fill("w").join(" "), { stream: true }));
+  const text = await stream.text();
+  assert.equal(text.split("\n\n").length - 1, words + 2);
+});

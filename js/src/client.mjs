@@ -7,10 +7,10 @@
 import { AMD_ROOTS } from "./amd-roots.mjs";
 import { NO_CERTIFICATES, STALE_LIST } from "./amd.mjs";
 import { verifyAttestation } from "./attestation.mjs";
-import { concat, fromUtf8, randomBytes, toHex, utf8 } from "./bytes.mjs";
+import { ByteCollector, fromUtf8, randomBytes, toHex, utf8 } from "./bytes.mjs";
 import { KubeTeeE2eeError, fail } from "./errors.mjs";
 import { REFERENCE_SIGNING_KEY, REFERENCE_URL, authenticateReference } from "./reference.mjs";
-import { CONTENT_TYPE, MAX_RECIPIENTS, PATH, StreamOpener, openDocument, sealRequest } from "./wire.mjs";
+import { CONTENT_TYPE, EventSplitter, MAX_RECIPIENTS, PATH, StreamOpener, openDocument, sealRequest } from "./wire.mjs";
 
 /** A request is sent at most this many times: once, and once more for each new key it accepts. */
 const MAX_NEW_KEYS_PER_REQUEST = 5;
@@ -74,8 +74,10 @@ export const PINNED_TRUST = Object.freeze({
  *   kubetee.ai and AMD's revocation list. Both are signed, so they may also be passed through the
  *   application's server. Defaults to the global `fetch`.
  * @property {{getItem(key: string): string | null, setItem(key: string, value: string): void}} [storage]
- *   Where the highest accepted version of the reference values is kept between visits, for example
- *   `localStorage`. Without it an older signed list is refused only within one page load.
+ *   Where the highest accepted version of the reference values and the time of the newest AMD
+ *   revocation list are kept between visits, for example `localStorage`. The tabs of the
+ *   application share it: it is read again at every use, and a value in it is never lowered.
+ *   Without it an older signed list is refused only within one page load.
  *
  * @typedef {import("./attestation.mjs").VerifiedKey} VerifiedKey
  *
@@ -86,6 +88,9 @@ export const PINNED_TRUST = Object.freeze({
  * @property {Record<string, string>} headers  the response headers the gateway encrypted
  * @property {string | undefined} modelGroup   which model answered (`x-litellm-model-group`)
  * @property {string} kid            the key id of the instance that answered
+ * @property {"pinned" | "unpinned"} machineIdentity
+ *   Whether the published list that admitted that instance names the machines. "unpinned" means
+ *   the list did not say which processors may serve: the same value as `verify()` returns.
  * @property {boolean} stream        whether the answer is an event stream
  * @property {() => AsyncGenerator<Uint8Array, void, void>} bytes
  *   The decrypted body as it arrives. Use it once. For a stream that was cut it throws
@@ -94,7 +99,34 @@ export const PINNED_TRUST = Object.freeze({
  * @property {() => Promise<any>} json     the whole decrypted body, parsed
  * @property {() => AsyncGenerator<string, void, void>} events
  *   For an event stream: the text of each `data:` event of the decrypted stream, up to `[DONE]`.
+ *   For an answer that is not a stream (`stream` is false: the gateway refused the request) it
+ *   throws `not-a-stream` and leaves the body unread, for `text()` or `json()`.
  */
+
+/** The codes of the format's refusals, each with this library's own text for it. */
+const REFUSALS = Object.freeze({
+  kubetee_e2ee_key_unknown: "the instance that answered holds none of the keys the request was encrypted to",
+  kubetee_e2ee_stale: "the gateway's encryption layer refused the request as too old or too new: check this device's clock",
+  kubetee_e2ee_replay: "the gateway's encryption layer has already received this request document",
+  kubetee_e2ee_too_large: "the request is too large to be sent encrypted",
+  kubetee_e2ee_busy: "the gateway is busy with large requests; try again",
+  kubetee_e2ee_unsupported_version: "the gateway's encryption layer refused the format version",
+  kubetee_e2ee_unsupported_route: "the gateway's encryption layer does not serve this route",
+  kubetee_e2ee_malformed: "the gateway's encryption layer refused the request document",
+  kubetee_e2ee_decrypt_failed: "the gateway's encryption layer could not open the request",
+});
+
+/**
+ * The `server_time` of a stale refusal: the gateway writes the seconds as a string of digits. A
+ * whole number is read too. It is not authenticated, and anything else is not a time.
+ * @param {unknown} value
+ * @returns {number | undefined}
+ */
+function claimedTime(value) {
+  if (typeof value === "string" && /^(0|[1-9][0-9]{0,11})$/.test(value)) return Number(value);
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value < 1e12) return value;
+  return undefined;
+}
 
 function validateOptions(options) {
   if (options === null || typeof options !== "object") throw new TypeError("createClient needs an options object");
@@ -117,13 +149,13 @@ function validateOptions(options) {
  * refusal of this library ("transport"), never an error of another kind.
  */
 async function readClear(response, limit = MAX_CLEAR_ANSWER_BYTES) {
-  const parts = [];
+  const body = new ByteCollector();
   let total = 0;
   try {
     if (!response.body) {
       const whole = new Uint8Array(await response.arrayBuffer());
       total = whole.length;
-      parts.push(whole);
+      if (total <= limit) body.push(whole);
     } else {
       const reader = response.body.getReader();
       for (;;) {
@@ -134,14 +166,14 @@ async function readClear(response, limit = MAX_CLEAR_ANSWER_BYTES) {
           await reader.cancel().catch(() => {});
           break;
         }
-        parts.push(value);
+        body.push(value);
       }
     }
   } catch (error) {
     return fail("transport", "an answer could not be read to its end", { cause: error });
   }
   if (total > limit) fail("transport", "an answer is larger than this client reads");
-  return concat(...parts);
+  return body.bytes();
 }
 
 /**
@@ -151,8 +183,8 @@ async function readClear(response, limit = MAX_CLEAR_ANSWER_BYTES) {
 export function createClientWithTrust(options, trust) {
   const { gateway, endpoint, fetcher, publicFetch, headers: extraHeaders, storage } = validateOptions(options);
 
-  /** key id -> the verified key, when it was verified, and when it last answered. */
-  /** @type {Map<string, {key: VerifiedKey, verifiedAt: number, answeredAt: number}>} */
+  /** key id -> the verified key, when its attestation was asked for, and when it last answered. */
+  /** @type {Map<string, {key: VerifiedKey, askedAt: number, answeredAt: number}>} */
   const keys = new Map();
   let tick = 0;
 
@@ -160,14 +192,40 @@ export function createClientWithTrust(options, trust) {
 
   /** @type {{document: any, version: number, fetchedAt: number} | null} */
   let reference = null;
+  /** A number kept in `storage`, or undefined. Storage that cannot be read gives no floor; the lists are still signature-checked. */
+  const readStored = (name) => {
+    try {
+      const stored = storage?.getItem(name);
+      if (typeof stored === "string" && /^(0|[1-9][0-9]{0,15})$/.test(stored)) return Number(stored);
+    } catch {
+      // as if nothing were stored
+    }
+    return undefined;
+  };
+  /** Writes a floor. When that fails the floor holds for this page load only. */
+  const writeStored = (name, value) => {
+    try {
+      storage?.setItem(name, String(value));
+    } catch {
+      // kept in memory
+    }
+  };
+  /**
+   * A floor is the larger of what this client holds and what the storage holds: another tab of
+   * the application shares the storage, and it may have accepted a newer list. The storage is
+   * read again at every use, and a stored value below the one held here is put right.
+   */
+  const floorOf = (name, held) => {
+    const stored = readStored(name);
+    if (stored !== undefined && stored > (held ?? -1)) return stored;
+    if (held !== undefined && held > (stored ?? 0)) writeStored(name, held);
+    return held;
+  };
+
   let referenceFloor = 0;
-  try {
-    const stored = storage?.getItem(STORAGE_KEY);
-    if (typeof stored === "string" && /^(0|[1-9][0-9]{0,15})$/.test(stored)) referenceFloor = Number(stored);
-  } catch {
-    // Storage that cannot be read gives no floor; the list is still signature-checked.
-  }
-  /** @type {Map<string, {der: Uint8Array, fetchedAt: number}>} */
+  /** The highest version of the published list accepted, by this client or by another on the same storage. */
+  const currentReferenceFloor = () => (referenceFloor = floorOf(STORAGE_KEY, referenceFloor) ?? 0);
+  /** @type {Map<string, {der: Uint8Array, fetchedAt: number, thisUpdate: number}>} */
   const revocationLists = new Map();
   /**
    * Per product, the `thisUpdate` of the newest authentic revocation list this client has seen. A list from
@@ -175,22 +233,16 @@ export function createClientWithTrust(options, trust) {
    * @type {Map<string, number>}
    */
   const revocationFloors = new Map();
-  for (const { product } of trust.roots) {
-    try {
-      const stored = storage?.getItem(REVOCATION_STORAGE_KEY + product);
-      if (typeof stored === "string" && /^(0|[1-9][0-9]{0,11})$/.test(stored)) revocationFloors.set(product, Number(stored));
-    } catch {
-      // Storage that cannot be read gives no floor; the list is still signature-checked.
-    }
-  }
+  /** @param {string} product @returns {number | undefined} */
+  const currentRevocationFloor = (product) => {
+    const floor = floorOf(REVOCATION_STORAGE_KEY + product, revocationFloors.get(product));
+    if (floor !== undefined) revocationFloors.set(product, floor);
+    return floor;
+  };
   function raiseRevocationFloor(product, thisUpdate) {
-    if (!(thisUpdate > (revocationFloors.get(product) ?? -1))) return;
+    if (!(thisUpdate > (currentRevocationFloor(product) ?? -1))) return;
     revocationFloors.set(product, thisUpdate);
-    try {
-      storage?.setItem(REVOCATION_STORAGE_KEY + product, String(thisUpdate));
-    } catch {
-      // The floor then holds for this page load only.
-    }
+    writeStored(REVOCATION_STORAGE_KEY + product, thisUpdate);
   }
 
   /** @param {string} url @param {string} what @param {RequestInit} [init] */
@@ -213,7 +265,9 @@ export function createClientWithTrust(options, trust) {
   /** The published list, authenticated. `refresh` reads it again even when a copy is held. */
   async function loadReference(refresh = false, signal = undefined) {
     const now = trust.now();
-    if (!refresh && reference && now - reference.fetchedAt < REFERENCE_MAX_AGE_MS) return reference;
+    // The held copy, unless another tab on the same storage has accepted a newer version since:
+    // the copy would then be refused as older, so the list is read again.
+    if (!refresh && reference && now - reference.fetchedAt < REFERENCE_MAX_AGE_MS && !(reference.version < currentReferenceFloor())) return reference;
     const bytes = await publicGet(trust.referenceUrl, "the published reference values", refresh ? { cache: "no-store", signal } : { signal });
     let document;
     try {
@@ -221,20 +275,18 @@ export function createClientWithTrust(options, trust) {
     } catch {
       return fail("reference-signature", "the published list is not JSON");
     }
-    const { version } = await authenticateReference(document, { signingKey: trust.signingKey, now: now / 1000, minVersion: referenceFloor });
-    // Another read of the list may have finished while this one was being verified. Checked here
-    // with nothing awaited before the copy is held, so an older list never takes the place of a
-    // newer one. (A check that already holds the older list is refused in `verifyAttestation`.)
-    if (version < referenceFloor) {
-      fail("reference-anti-rollback", `the list's version ${version} is below the version ${referenceFloor} this client accepted before`);
+    const { version } = await authenticateReference(document, { signingKey: trust.signingKey, now: now / 1000, minVersion: currentReferenceFloor });
+    // Another read of the list, here or in another tab, may have finished while this one was
+    // being verified. Checked here with nothing awaited before the copy is held, so an older list
+    // never takes the place of a newer one. (A check that already holds the older list is refused
+    // in `verifyAttestation`.)
+    const floor = currentReferenceFloor();
+    if (version < floor) {
+      fail("reference-anti-rollback", `the list's version ${version} is below the version ${floor} this client accepted before`);
     }
-    if (version > referenceFloor) {
+    if (version > floor) {
       referenceFloor = version;
-      try {
-        storage?.setItem(STORAGE_KEY, String(version));
-      } catch {
-        // The floor then holds for this page load only.
-      }
+      writeStored(STORAGE_KEY, version); // at once; the next read of the floor would store it too
     }
     reference = { document, version, fetchedAt: now };
     return reference;
@@ -243,7 +295,8 @@ export function createClientWithTrust(options, trust) {
   async function loadRevocationList(product, signal) {
     const now = trust.now();
     const held = revocationLists.get(product);
-    if (held && now - held.fetchedAt < REVOCATION_MAX_AGE_MS) return held.der;
+    // As for the published list: a held copy that another tab has overtaken is read again.
+    if (held && now - held.fetchedAt < REVOCATION_MAX_AGE_MS && !(held.thisUpdate < (currentRevocationFloor(product) ?? -1))) return held.der;
     let der;
     try {
       der = await publicGet(trust.revocationUrl(product), "AMD's revocation list", { signal });
@@ -260,8 +313,12 @@ export function createClientWithTrust(options, trust) {
   /** The checks that depend on the published list: a newer list may admit what an older one did not. */
   const LIST_CHECKS = new Set(["reference-measurement", "snp-machine-identity", "snp-guest-policy", "snp-vmpl", "snp-tcb-minimum"]);
 
-  /** Verify an envelope for `nonce` and add its key to the set. */
-  async function verify(envelope, nonce, signal) {
+  /**
+   * Verify an envelope for `nonce` and add its key to the set. `askedAt` is when the nonce was
+   * made: the key's hour counts from there, and an envelope that arrives later than that hour is
+   * not used at all.
+   */
+  async function verify(envelope, nonce, signal, askedAt) {
     const run = async (held) => {
       try {
         return await runOnce(held);
@@ -280,33 +337,35 @@ export function createClientWithTrust(options, trust) {
     let usedHeldList = null;
     const runOnce = async (held) => {
       usedHeldList = null;
-      /** @type {Map<string, Uint8Array>} */
+      /** @type {Map<string, {der: Uint8Array, askedAt: number}>} */
       const fetched = new Map();
       const key = await verifyAttestation(envelope, {
         nonce,
         gateway,
-        now: trust.now() / 1000,
+        // A function: the time is read after each list has arrived, not before the wait for it.
+        now: () => trust.now() / 1000,
         reference: held.document,
         // A function: the list is checked late in the verification, and another check of this
         // client may have accepted a newer list by then.
-        minReferenceVersion: () => referenceFloor,
-        minRevocationListTime: (product) => revocationFloors.get(product),
+        minReferenceVersion: currentReferenceFloor,
+        minRevocationListTime: currentRevocationFloor,
         // An authentic, current list is remembered and held at once, whatever it says and whatever
         // the later checks say: a list that revokes must not be replaceable by an older one.
         onRevocationList: (product, thisUpdate) => {
           raiseRevocationFloor(product, thisUpdate);
           // Not older than the newest one seen (that was checked a moment ago, with nothing awaited
-          // since), so it may take the place of the held copy.
-          const der = fetched.get(product);
-          if (der && revocationLists.get(product)?.der !== der) revocationLists.set(product, { der, fetchedAt: trust.now() });
+          // since), so it may take the place of the held copy. Its age counts from the request for it.
+          const mine = fetched.get(product);
+          if (mine && revocationLists.get(product)?.der !== mine.der) revocationLists.set(product, { der: mine.der, fetchedAt: mine.askedAt, thisUpdate });
         },
         signingKey: trust.signingKey,
         roots: trust.roots,
         revocationList: async (product) => {
           const before = revocationLists.get(product)?.der;
+          const listAskedAt = trust.now();
           const der = await loadRevocationList(product, signal);
           if (der === before) usedHeldList = product;
-          fetched.set(product, der);
+          else fetched.set(product, { der, askedAt: listAskedAt });
           return der;
         },
       });
@@ -324,9 +383,13 @@ export function createClientWithTrust(options, trust) {
       if (again.version === held.version) throw error;
       key = await run(again);
     }
-    const now = trust.now();
+    // An answer that was held back is not a fresh attestation, whatever its nonce says.
+    const waited = trust.now() - askedAt;
+    if (!(waited <= MAX_KEY_AGE_MS)) {
+      fail("nonce", `the attestation arrived ${Math.round(waited / 60_000)} minutes after it was asked for: it is not used`);
+    }
     keys.delete(key.kid);
-    keys.set(key.kid, { key, verifiedAt: now, answeredAt: ++tick });
+    keys.set(key.kid, { key, askedAt, answeredAt: ++tick });
     while (keys.size > MAX_RECIPIENTS) {
       // Drop the key that has not answered for longest.
       let oldest = null;
@@ -373,6 +436,7 @@ export function createClientWithTrust(options, trust) {
   /** One attestation call with a new nonce, verified. */
   async function attestOnce(signal) {
     const nonce = newNonce();
+    const askedAt = trust.now();
     let response;
     try {
       response = await fetcher(`${endpoint}/v1/attestation?nonce=${nonce}&e2ee=1`, { method: "GET", headers: await requestHeaders(), signal });
@@ -387,12 +451,28 @@ export function createClientWithTrust(options, trust) {
       if (error instanceof KubeTeeE2eeError) throw error;
       return fail("envelope", "the answer is not an attestation envelope");
     }
-    return verify(envelope, nonce, signal);
+    return verify(envelope, nonce, signal, askedAt);
   }
 
-  function dropOldKeys() {
+  /**
+   * Before every use of the keys: a key is used for an hour from the moment its attestation was
+   * asked for, and only as long as this client (or another tab on the same storage) has accepted
+   * no published list and no AMD revocation list newer than the ones the key was verified under.
+   * A newer list may revoke the key's machine, release or certificate chain; the instance is then
+   * attested again, under the newer list.
+   */
+  function dropUnusableKeys() {
+    if (keys.size === 0) return;
     const now = trust.now();
-    for (const [kid, entry] of keys) if (now - entry.verifiedAt > MAX_KEY_AGE_MS) keys.delete(kid);
+    const version = currentReferenceFloor();
+    /** @type {Map<string, number | undefined>} */
+    const listTimes = new Map();
+    for (const [kid, { key, askedAt }] of keys) {
+      if (!listTimes.has(key.product)) listTimes.set(key.product, currentRevocationFloor(key.product));
+      const listTime = listTimes.get(key.product);
+      const superseded = key.referenceVersion < version || (listTime !== undefined && key.revocationListTime < listTime);
+      if (superseded || !(now - askedAt <= MAX_KEY_AGE_MS)) keys.delete(kid);
+    }
   }
 
   // --- chat -----------------------------------------------------------------------------------------------
@@ -417,6 +497,14 @@ export function createClientWithTrust(options, trust) {
         { status: response.status },
       );
     }
+    // Only a code of the format is taken from this answer, and only as one of this library's own
+    // strings. Whatever else stands in its place is text of whoever wrote the answer: it is not
+    // put into an error message, which an application may well show.
+    if (!Object.hasOwn(REFUSALS, error.code)) {
+      return fail("refused", `the gateway's encryption layer refused the request with a code this library does not know (HTTP ${response.status}); the request is not sent in plain`, {
+        status: response.status,
+      });
+    }
     return { code: error.code, body };
   }
 
@@ -434,17 +522,23 @@ export function createClientWithTrust(options, trust) {
     if (payload === null || typeof payload !== "object") throw new TypeError("the chat request is an object");
     const plaintext = utf8(JSON.stringify(payload));
     const { signal } = init;
-    dropOldKeys();
 
     let accepted = 0;
     let busy = 0;
     for (;;) {
-      // Also on a later turn of this loop: another request of the page may have dropped keys that
-      // grew old while this one waited.
-      while (keys.size === 0) await attest(signal);
+      // On every turn of this loop: a request can wait for a long time between two turns, and the
+      // keys of the turn before may have grown old or been superseded in the meantime.
+      dropUnusableKeys();
+      while (keys.size === 0) {
+        await attest(signal);
+        dropUnusableKeys();
+      }
       // A new content key and a new nonce for every document, a second attempt included.
       const nonce = newNonce();
-      const recipients = new Map([...keys].map(([kid, entry]) => [kid, entry.key.publicKey]));
+      const askedAt = trust.now();
+      /** The instances this document goes to, as they were verified. */
+      const sentTo = new Map([...keys].map(([kid, entry]) => [kid, entry.key]));
+      const recipients = new Map([...sentTo].map(([kid, key]) => [kid, key.publicKey]));
       const ts = String(Math.floor(trust.now() / 1000));
       const { document, contentKey } = await sealRequest(plaintext, recipients, ts);
       const kids = new Set(recipients.keys());
@@ -470,9 +564,9 @@ export function createClientWithTrust(options, trust) {
           return fail("response", "the answer is not an encrypted answer document: it is not text");
         }
         const { meta, body } = await openDocument(text, contentKey, kids);
-        return answer(meta, false, single(body));
+        return answer(meta, false, single(body), sentTo);
       }
-      if (contentType === "text/event-stream") return openStream(response, contentKey, kids, signal);
+      if (contentType === "text/event-stream") return openStream(response, contentKey, kids, signal, sentTo);
 
       const { code, body } = await readRefusal(response);
       if (code === "kubetee_e2ee_key_unknown") {
@@ -485,7 +579,7 @@ export function createClientWithTrust(options, trust) {
           // The same checks as for a first attestation, all of them, for the nonce of this request.
           let key;
           try {
-            key = await verify(envelope, nonce, signal);
+            key = await verify(envelope, nonce, signal, askedAt);
           } catch (error) {
             // The instance that answered has no AMD certificates yet (it has just started). Its
             // envelope is not used. The client asks the gateway itself, as for an answer that
@@ -514,23 +608,12 @@ export function createClientWithTrust(options, trust) {
         await trust.sleep(1000);
         continue;
       }
-      const serverTime = code === "kubetee_e2ee_stale" && Number.isFinite(body.server_time) ? body.server_time : undefined;
-      fail("refused", refusalText(code), { code, status: response.status, serverTime });
+      fail("refused", `${REFUSALS[code]} (${code}); the request is not sent in plain`, {
+        code,
+        status: response.status,
+        serverTime: code === "kubetee_e2ee_stale" ? claimedTime(body.server_time) : undefined,
+      });
     }
-  }
-
-  function refusalText(code) {
-    const known = {
-      kubetee_e2ee_stale: "the gateway's encryption layer refused the request as too old or too new: check this device's clock",
-      kubetee_e2ee_replay: "the gateway's encryption layer has already received this request document",
-      kubetee_e2ee_too_large: "the request is too large to be sent encrypted",
-      kubetee_e2ee_busy: "the gateway is busy with large requests; try again",
-      kubetee_e2ee_unsupported_version: "the gateway's encryption layer refused the format version",
-      kubetee_e2ee_unsupported_route: "the gateway's encryption layer does not serve this route",
-      kubetee_e2ee_malformed: "the gateway's encryption layer refused the request document",
-      kubetee_e2ee_decrypt_failed: "the gateway's encryption layer could not open the request",
-    };
-    return `${known[code] ?? "the gateway's encryption layer refused the request"} (${code}); the request is not sent in plain`;
   }
 
   /** The whole body of an answer that is not a stream, up to a bound. */
@@ -542,7 +625,9 @@ export function createClientWithTrust(options, trust) {
     };
 
   /** @returns {ChatAnswer} */
-  function answer(meta, stream, source) {
+  function answer(meta, stream, source, sentTo) {
+    // `meta.kid` is one of the keys the request was encrypted to: `readMeta` refuses any other.
+    const instance = /** @type {VerifiedKey} */ (sentTo.get(meta.kid));
     const entry = keys.get(meta.kid);
     if (entry) entry.answeredAt = ++tick;
     let used = false;
@@ -552,9 +637,9 @@ export function createClientWithTrust(options, trust) {
       return source();
     };
     const text = async () => {
-      const parts = [];
-      for await (const part of bytes()) parts.push(part);
-      return fromUtf8(concat(...parts));
+      const whole = new ByteCollector();
+      for await (const part of bytes()) whole.push(part);
+      return fromUtf8(whole.bytes());
     };
     return {
       status: meta.status,
@@ -563,16 +648,24 @@ export function createClientWithTrust(options, trust) {
       headers: meta.headers,
       modelGroup: meta.headers["x-litellm-model-group"],
       kid: meta.kid,
+      machineIdentity: instance.machineIdentity,
       stream,
       bytes,
       text,
       json: async () => JSON.parse(await text()),
-      events: () => sseEvents(bytes()),
+      events: () => {
+        // An answer that is not a stream has no events. Reading it as one would give nothing and
+        // look like an empty answer, when it is the gateway's error (a wrong key, an unknown model).
+        if (!stream) {
+          fail("not-a-stream", `the answer (HTTP ${meta.status}) is not an event stream: read it with json() or text()`, { status: meta.status });
+        }
+        return sseEvents(bytes());
+      },
     };
   }
 
   /** Opens the start event, then hands out the rest of the stream as it arrives. */
-  async function openStream(response, contentKey, kids, signal) {
+  async function openStream(response, contentKey, kids, signal, sentTo) {
     if (!response.body) fail("plain-answer", "the stream has no body");
     const reader = response.body.getReader();
     const opener = new StreamOpener(contentKey, kids);
@@ -602,7 +695,7 @@ export function createClientWithTrust(options, trust) {
       throw error;
     }
     const meta = /** @type {import("./wire.mjs").Meta} */ (opener.meta);
-    return answer(meta, true, async function* () {
+    const source = async function* () {
       try {
         for (;;) {
           while (pending.length) yield /** @type {Uint8Array} */ (pending.shift());
@@ -612,20 +705,16 @@ export function createClientWithTrust(options, trust) {
       } finally {
         if (!ended) await reader.cancel().catch(() => {});
       }
-    });
+    };
+    return answer(meta, true, source, sentTo);
   }
 
   /** The `data:` events of a decrypted event stream. */
   async function* sseEvents(source) {
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    let buffered = "";
+    const splitter = new EventSplitter();
     for await (const part of source) {
-      buffered += decoder.decode(part, { stream: true });
-      for (;;) {
-        const match = /\r?\n\r?\n/.exec(buffered);
-        if (!match) break;
-        const block = buffered.slice(0, match.index);
-        buffered = buffered.slice(match.index + match[0].length);
+      for (const block of splitter.push(decoder.decode(part, { stream: true }))) {
         const data = block
           .split(/\r?\n/)
           .filter((line) => line.startsWith("data:"))
@@ -649,7 +738,10 @@ export function createClientWithTrust(options, trust) {
      */
     verify: (init = {}) => attest(init.signal),
     /** The instances verified so far. @returns {VerifiedKey[]} */
-    keys: () => [...keys.values()].map((entry) => ({ ...entry.key })),
+    keys: () => {
+      dropUnusableKeys();
+      return [...keys.values()].map((entry) => ({ ...entry.key }));
+    },
   };
 }
 

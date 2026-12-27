@@ -48,7 +48,9 @@ const framed = (bytes) => concat(bigEndian(bytes.length, 8), bytes);
  * @typedef {object} VerifyOptions
  * @property {string} nonce               the 64 hex characters this client made for this call
  * @property {string} gateway             the name of the gateway the client means to reach
- * @property {number} now                 verification time, seconds since 1970
+ * @property {number | (() => number)} now  verification time, seconds since 1970, or a function that gives
+ *   it. A function is asked at each use, after the list at hand has arrived: a caller that waits
+ *   for an answer must not check it against the time from before the wait.
  * @property {unknown} reference          the published list, parsed (it is authenticated here)
  * @property {(product: string) => Promise<Uint8Array | undefined>} revocationList  AMD's list for the product, DER
  * @property {number | (() => number | undefined)} [minReferenceVersion]  the highest version of the published
@@ -237,7 +239,8 @@ async function readKeyEntry(keyset, gateway) {
 export async function verifyAttestation(envelope, options) {
   const { nonce, gateway, now, reference, revocationList, minReferenceVersion, minRevocationListTime } = options;
   if (typeof gateway !== "string" || gateway === "") throw new TypeError("the gateway name is required");
-  if (!Number.isFinite(now)) throw new TypeError("the verification time is required");
+  const clock = typeof now === "function" ? now : () => now;
+  if (!Number.isFinite(clock())) throw new TypeError("the verification time is required");
   if (!isObject(envelope)) fail("envelope", "the answer is not an attestation envelope");
   const env = /** @type {Record<string, any>} */ (envelope);
   // AMD SEV-SNP only. Any other kind of evidence, or none, is refused.
@@ -247,7 +250,7 @@ export async function verifyAttestation(envelope, options) {
   const { reportData, boundKey } = await expectedReportData(env, nonce);
 
   const verified = await verifyHardwareReport(env.evidence.snp.attestation_report, env.evidence.snp.cert_chain, {
-    now,
+    now: clock(),
     roots: options.roots ?? AMD_ROOTS,
   });
   const report = verified.report;
@@ -266,8 +269,10 @@ export async function verifyAttestation(envelope, options) {
     if (!equal(bytes, report.reportData)) fail("request-binding", "evidence.quote_report_data is not the report's REPORT_DATA");
   }
 
-  const revocation = await checkRevocation(await revocationList(verified.product), verified, {
-    now,
+  // The list first, then the time: a list that was held back is checked against the time now.
+  const list = await revocationList(verified.product);
+  const revocation = await checkRevocation(list, verified, {
+    now: clock(),
     // A function, so that the newest list seen is asked for after this list was authenticated.
     minThisUpdate: () => minRevocationListTime?.(verified.product),
     onAuthenticList: (thisUpdate) => options.onRevocationList?.(verified.product, thisUpdate),
@@ -275,7 +280,7 @@ export async function verifyAttestation(envelope, options) {
 
   await authenticateReference(reference, {
     signingKey: options.signingKey ?? REFERENCE_SIGNING_KEY,
-    now,
+    now: clock(),
     minVersion: minReferenceVersion,
   });
   const admitted = admitReport(report, reference);

@@ -449,7 +449,8 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
         if (!/^[0-9a-f]{64}$/.test(nonce ?? "")) return refusal(409, "kubetee_e2ee_key_unknown", { attestation_error: "no nonce" });
         return refusal(409, "kubetee_e2ee_key_unknown", { attestation: await instance.attest(nonce) });
       }
-      if (Math.abs(Number(document.ts) - world.now) > 300) return refusal(400, "kubetee_e2ee_stale", { server_time: world.now });
+      // As the gateway writes it: the seconds as a string of digits.
+      if (Math.abs(Number(document.ts) - world.now) > 300) return refusal(400, "kubetee_e2ee_stale", { server_time: String(Math.trunc(world.now)) });
       let contentKey, plaintext;
       try {
         contentKey = await hpkeOpen(e2ee.privateKey, publicKey, utf8(`${VERSION} key ${kid}`), fromBase64Url(mine.wk));

@@ -301,6 +301,56 @@ function isJson(text) {
 }
 
 /**
+ * Cuts a text that arrives in pieces into the events of an event stream: an event ends with a
+ * blank line, written with LF or CRLF. Each piece is looked at once. What has arrived of an
+ * unfinished event is kept as the pieces it came in and is put together only when its end is
+ * found, so an event of many pieces costs time in proportion to its size.
+ */
+export class EventSplitter {
+  constructor() {
+    /** The pieces of the unfinished event. @type {string[]} */
+    this.parts = [];
+    /** Its length so far, in UTF-16 code units. */
+    this.held = 0;
+    /** Its last three characters: the end of an event may lie across two pieces. */
+    this.tail = "";
+  }
+
+  /**
+   * @param {string} text  the next piece
+   * @returns {string[]} the events that ended in this piece, without their blank line
+   */
+  push(text) {
+    const blocks = [];
+    let piece = text;
+    for (;;) {
+      // An end that was already there would have been found before, so a match ends in `piece`.
+      const probe = this.tail + piece;
+      const match = /\r?\n\r?\n/.exec(probe);
+      if (!match) {
+        if (piece !== "") this.parts.push(piece);
+        this.held += piece.length;
+        this.tail = probe.slice(-3);
+        return blocks;
+      }
+      const start = match.index - this.tail.length; // in `piece`; negative when the end began in the tail
+      let block = this.parts.join("") + piece.slice(0, Math.max(start, 0));
+      if (start < 0) block = block.slice(0, start);
+      blocks.push(block);
+      piece = piece.slice(start + match[0].length);
+      this.parts = [];
+      this.held = 0;
+      this.tail = "";
+    }
+  }
+
+  /** What has arrived of an event that has not ended. @returns {string} */
+  rest() {
+    return this.parts.join("");
+  }
+}
+
+/**
  * Opens an encrypted event stream as it arrives. Feed it the bytes of the HTTP body with `push`,
  * call `end` when the body ends. Both return the decrypted pieces of the inner body, in order.
  * A stream that ends without its `end` event was cut: `end` then throws `stream-cut`.
@@ -311,7 +361,7 @@ export class StreamOpener {
     this.contentKey = contentKey;
     this.kids = kids;
     this.decoder = new TextDecoder("utf-8", { fatal: true });
-    this.buffered = "";
+    this.splitter = new EventSplitter();
     /** @type {RecordOpener | null} */
     this.opener = null;
     /** @type {Meta | null} */
@@ -320,19 +370,19 @@ export class StreamOpener {
 
   /** @param {Uint8Array} bytes @returns {Promise<Uint8Array[]>} */
   async push(bytes) {
+    let text;
     try {
-      this.buffered += this.decoder.decode(bytes, { stream: true });
+      text = this.decoder.decode(bytes, { stream: true });
     } catch {
-      fail("response", "the stream is not text");
+      return fail("response", "the stream is not text");
     }
-    // An event of megabytes without an end is not this format; bound what is held.
-    if (this.buffered.length > 2 * MAX_DOCUMENT_BYTES) fail("response", "a stream event is too large");
+    const blocks = this.splitter.push(text);
+    // An event of megabytes is not this format; bound what is held and what is opened.
+    if (this.splitter.held > 2 * MAX_DOCUMENT_BYTES || blocks.some((block) => block.length > 2 * MAX_DOCUMENT_BYTES)) {
+      fail("response", "a stream event is too large");
+    }
     const pieces = [];
-    for (;;) {
-      const match = /\r?\n\r?\n/.exec(this.buffered);
-      if (!match) break;
-      const block = this.buffered.slice(0, match.index);
-      this.buffered = this.buffered.slice(match.index + match[0].length);
+    for (const block of blocks) {
       const piece = await this.event(block);
       if (piece && piece.length) pieces.push(piece);
     }
@@ -342,11 +392,12 @@ export class StreamOpener {
   /** @returns {Promise<Uint8Array[]>} */
   async end() {
     let rest = [];
-    if (this.buffered.trim() !== "") {
+    const buffered = this.splitter.rest();
+    if (buffered.trim() !== "") {
       // The connection ended without the blank line that ends an event. What is left is read if it
       // is a whole event. If it is the beginning of one (a line that is not yet "data:" and JSON),
       // the stream was cut inside that event: nothing of it is used, and the answer is incomplete.
-      const lines = this.buffered.split(/\r?\n/).filter((line) => line !== "" && !line.startsWith(":"));
+      const lines = buffered.split(/\r?\n/).filter((line) => line !== "" && !line.startsWith(":"));
       const begun = lines.length === 1 && ("data:".startsWith(lines[0]) || (lines[0].startsWith("data:") && !isJson(lines[0].slice(5))));
       if (begun && this.opener && !this.opener.finished) {
         fail("stream-cut", "the stream ended in the middle of an event: the answer is incomplete");

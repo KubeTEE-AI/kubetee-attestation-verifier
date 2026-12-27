@@ -153,3 +153,33 @@ test("a cut, reordered or altered stream is refused", async () => {
   // The stream of another request.
   await refused(openStream(vector.response_stream, contentKey), "response", /does not open/);
 });
+
+test("events are split the same way whatever the pieces, line ends included", async () => {
+  // The vector's stream with every kind of line end and with comments, in pieces of every small
+  // size: the boundary of an event may fall anywhere in a piece, or between two of them.
+  const lf = ": ping\n\n" + vector.response_stream.replaceAll("\n\n", "\n\n: keep-alive\n\n");
+  const crlf = lf.replaceAll("\n\n", "\r\n\r\n");
+  const mixed = lf.replaceAll("\n\n", "\r\n\n");
+  const other = lf.replaceAll("\n\n", "\n\r\n");
+  for (const text of [lf, crlf, mixed, other]) {
+    for (const chunk of [1, 2, 3, 4, 5, 6, 7, 11, 64, 1000]) {
+      assert.equal((await openStream(text, undefined, chunk)).body, vector.stream_body, `pieces of ${chunk}`);
+    }
+  }
+  // A stream cut inside an event is still told from one that ended between two events.
+  const cut = vector.response_stream.slice(0, vector.response_stream.lastIndexOf("data:") + 20);
+  for (const chunk of [0, 1, 3, 50]) await refused(openStream(cut, undefined, chunk), "stream-cut", /middle of an event/);
+});
+
+test("an event that never ends costs time in proportion to its size", async () => {
+  // 8 MiB without the blank line that ends an event, in pieces of 512 bytes. Looking at all of it
+  // again for every piece would take tens of seconds.
+  const opener = new StreamOpener(fromHex(vector.stream_content_key), kids);
+  await opener.push(utf8(vector.response_stream.slice(0, vector.response_stream.indexOf("\n\n") + 2) + "data: "));
+  const piece = utf8("a".repeat(512));
+  const started = performance.now();
+  for (let sent = 0; sent < 8 * 1024 * 1024; sent += piece.length) await opener.push(piece);
+  await refused(opener.end(), "stream-cut", /middle of an event/);
+  const took = performance.now() - started;
+  assert.ok(took < 3000, `took ${Math.round(took)} ms`);
+});

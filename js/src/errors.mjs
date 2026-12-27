@@ -36,6 +36,7 @@
  *   "plain-answer"            the answer is not encrypted: it is not shown, and nothing is sent again in plain
  *   "response"                an encrypted answer does not open, or was altered
  *   "stream-cut"              a stream ended before its last record
+ *   "not-a-stream"            `events()` was called on an answer that is not an event stream
  */
 export class KubeTeeE2eeError extends Error {
   /**
@@ -51,7 +52,8 @@ export class KubeTeeE2eeError extends Error {
     /** The reason, without the check's name. */
     this.reason = message;
     /**
-     * For "refused": the code of the gateway's encryption layer. It is not authenticated.
+     * For "refused": the code of the gateway's encryption layer, one of the format's own codes
+     * (any other text in its place is not taken over). It is not authenticated.
      * For "amd-chain": "no_certificates" when the envelope carried no AMD certificates at all.
      */
     this.code = details.code;
