@@ -24,6 +24,7 @@
 //! accepted a weaker Intel TCB status. Only the second is
 //! [`BackendVerdict::complete`].
 
+use crate::evidence_headers::{HeaderError, header_value};
 use crate::registry::{self, RegistryError};
 use crate::tdx_dcap::{self, IntelQuoteCollateral, TdxQuotePolicy, TdxTcbStatus, VerifiedTdxQuote};
 use crate::tdx_identity::{TdxIdentityMatch, match_tdx_machine_identity};
@@ -138,13 +139,24 @@ pub enum BackendEvidenceError {
     Json(String),
     #[error("the backend evidence is not a JSON object")]
     NotObject,
+    #[error(transparent)]
+    Headers(#[from] HeaderError),
+    #[error("the response headers carry no {BACKEND_EVIDENCE_HEADER}")]
+    NoHeader,
 }
 
 /// Decode an `X-KubeTEE-Backend-Evidence` value: base64url (padding optional)
 /// of a JSON object. The decoded JSON object itself is accepted too, and so is
-/// the whole header line (`X-KubeTEE-Backend-Evidence: <value>`).
+/// the whole header line (`X-KubeTEE-Backend-Evidence: <value>`). Text of more
+/// than one line is read as the saved response headers, in which the value may
+/// come in parts ([`crate::evidence_headers`]).
 pub fn decode_backend_evidence(value: &str) -> Result<serde_json::Value, BackendEvidenceError> {
+    let joined;
     let mut text = value.trim();
+    if !text.starts_with('{') && text.lines().count() > 1 {
+        joined = header_value(value, BACKEND_EVIDENCE_HEADER)?;
+        text = joined.as_deref().ok_or(BackendEvidenceError::NoHeader)?;
+    }
     if let Some((name, rest)) = text.split_once(':')
         && name.trim().eq_ignore_ascii_case(BACKEND_EVIDENCE_HEADER)
     {

@@ -160,7 +160,7 @@ impl CertEntry {
     }
 }
 
-fn cert_entry(x: &serde_json::Value) -> Option<CertEntry> {
+pub(crate) fn cert_entry(x: &serde_json::Value) -> Option<CertEntry> {
     // Legacy shape: a bare PEM string.
     if let Some(s) = x.as_str() {
         let body = s.split("-----BEGIN CERTIFICATE-----").nth(1)?;
