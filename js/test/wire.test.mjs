@@ -124,8 +124,16 @@ test("a cut, reordered or altered stream is refused", async () => {
 
   // Cut: the end event never arrives.
   await refused(openStream(join(events.slice(0, -1))), "stream-cut", /incomplete/);
-  // Cut in the middle of an event.
-  await refused(openStream(vector.response_stream.slice(0, vector.response_stream.length - 40)), "response");
+  // Cut in the middle of an event: in its JSON, in its "data:" prefix, and right after the prefix.
+  await refused(openStream(vector.response_stream.slice(0, vector.response_stream.length - 40)), "stream-cut", /middle of an event/);
+  await refused(openStream(join(events.slice(0, 2)) + "dat"), "stream-cut", /middle of an event/);
+  await refused(openStream(join(events.slice(0, 2)) + "data:"), "stream-cut", /middle of an event/);
+  // The end event without the blank line after it is whole: the answer is complete.
+  assert.equal((await openStream(vector.response_stream.trimEnd())).body, vector.stream_body);
+  // What is left is a whole event that does not open: altered, not cut.
+  await refused(openStream(join(events.slice(0, 2)) + events[1]), "response", /does not open/);
+  // Before any start event, half an event is no encrypted answer at all.
+  await refused(openStream(events[0].slice(0, 30)), "plain-answer");
   // Only the start event.
   await refused(openStream(join(events.slice(0, 1))), "stream-cut");
   // Nothing at all, or a plain event stream of a model.

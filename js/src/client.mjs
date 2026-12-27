@@ -24,6 +24,10 @@ const REFERENCE_REREAD_AFTER_MS = 5 * 1000;
 /** Answers that are not ciphertext are small; more than this is not read. */
 const MAX_CLEAR_ANSWER_BYTES = 2 * 1024 * 1024;
 const BUSY_RETRIES = 2;
+/** The largest answer that is not a stream this client reads into memory. */
+const MAX_ANSWER_BYTES = 64 * 1024 * 1024;
+/** Request headers this library sets itself, on every call. The application cannot set them. */
+const OWN_HEADERS = ["content-type", "x-kubetee-e2ee-nonce"];
 /** An envelope without AMD's certificates (an instance in its first minutes) is asked for again this often. */
 const NO_CERTIFICATES_RETRIES = 2;
 const STORAGE_KEY = "kubetee-e2ee:reference-version";
@@ -107,22 +111,35 @@ function validateOptions(options) {
   return { gateway, endpoint: endpoint.replace(/\/+$/, ""), fetcher, publicFetch, headers: options.headers, storage: options.storage };
 }
 
-/** Reads at most `limit` bytes of a body that is expected to be small. */
+/**
+ * Reads at most `limit` bytes of a body. A body that breaks while it is read, or is larger, is a
+ * refusal of this library ("transport"), never an error of another kind.
+ */
 async function readClear(response, limit = MAX_CLEAR_ANSWER_BYTES) {
-  if (!response.body) return new Uint8Array(await response.arrayBuffer());
-  const reader = response.body.getReader();
   const parts = [];
   let total = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > limit) {
-      await reader.cancel().catch(() => {});
-      fail("transport", "an answer that should be small is too large");
+  try {
+    if (!response.body) {
+      const whole = new Uint8Array(await response.arrayBuffer());
+      total = whole.length;
+      parts.push(whole);
+    } else {
+      const reader = response.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > limit) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        parts.push(value);
+      }
     }
-    parts.push(value);
+  } catch (error) {
+    return fail("transport", "an answer could not be read to its end", { cause: error });
   }
+  if (total > limit) fail("transport", "an answer is larger than this client reads");
   return concat(...parts);
 }
 
@@ -152,6 +169,7 @@ export function createClientWithTrust(options, trust) {
   /** @type {Map<string, {der: Uint8Array, fetchedAt: number}>} */
   const revocationLists = new Map();
 
+  /** @param {string} url @param {string} what @param {RequestInit} [init] */
   async function publicGet(url, what, init) {
     let response;
     try {
@@ -160,14 +178,19 @@ export function createClientWithTrust(options, trust) {
       return fail("transport", `${what} could not be fetched from ${url}`, { cause: error });
     }
     if (!response.ok) fail("transport", `${what} could not be fetched from ${url}: HTTP ${response.status}`, { status: response.status });
-    return readClear(response);
+    try {
+      return await readClear(response);
+    } catch (error) {
+      if (error instanceof KubeTeeE2eeError) fail("transport", `${what} could not be read from ${url}: ${error.reason}`, { cause: error });
+      throw error;
+    }
   }
 
   /** The published list, authenticated. `refresh` reads it again even when a copy is held. */
-  async function loadReference(refresh = false) {
+  async function loadReference(refresh = false, signal = undefined) {
     const now = trust.now();
     if (!refresh && reference && now - reference.fetchedAt < REFERENCE_MAX_AGE_MS) return reference;
-    const bytes = await publicGet(trust.referenceUrl, "the published reference values", refresh ? { cache: "no-store" } : undefined);
+    const bytes = await publicGet(trust.referenceUrl, "the published reference values", refresh ? { cache: "no-store", signal } : { signal });
     let document;
     try {
       document = JSON.parse(fromUtf8(bytes));
@@ -187,13 +210,13 @@ export function createClientWithTrust(options, trust) {
     return reference;
   }
 
-  async function loadRevocationList(product) {
+  async function loadRevocationList(product, signal) {
     const now = trust.now();
     const held = revocationLists.get(product);
     if (held && now - held.fetchedAt < REVOCATION_MAX_AGE_MS) return held.der;
     let der;
     try {
-      der = await publicGet(trust.revocationUrl(product), "AMD's revocation list");
+      der = await publicGet(trust.revocationUrl(product), "AMD's revocation list", { signal });
     } catch (error) {
       if (error instanceof KubeTeeE2eeError) fail("amd-revocation", `no AMD revocation list (there is no unchecked pass): ${error.reason}`, { cause: error });
       throw error;
@@ -208,8 +231,23 @@ export function createClientWithTrust(options, trust) {
   const LIST_CHECKS = new Set(["reference-measurement", "snp-machine-identity", "snp-guest-policy", "snp-vmpl", "snp-tcb-minimum"]);
 
   /** Verify an envelope for `nonce` and add its key to the set. */
-  async function verify(envelope, nonce) {
+  async function verify(envelope, nonce, signal) {
     const run = async (held) => {
+      try {
+        return await runOnce(held);
+      } catch (error) {
+        // A held revocation list that no longer passes (it ran past its next update): drop it and
+        // read AMD's list again, once. A list that was just read is not read twice.
+        const product = error instanceof KubeTeeE2eeError && error.check === "amd-revocation" ? usedHeldList : null;
+        if (!product) throw error;
+        revocationLists.delete(product);
+        return runOnce(held);
+      }
+    };
+    /** The product whose held revocation list the last run used, if it used a held one. */
+    let usedHeldList = null;
+    const runOnce = async (held) => {
+      usedHeldList = null;
       /** @type {Map<string, Uint8Array>} */
       const fetched = new Map();
       const key = await verifyAttestation(envelope, {
@@ -221,7 +259,9 @@ export function createClientWithTrust(options, trust) {
         signingKey: trust.signingKey,
         roots: trust.roots,
         revocationList: async (product) => {
-          const der = await loadRevocationList(product);
+          const before = revocationLists.get(product)?.der;
+          const der = await loadRevocationList(product, signal);
+          if (der === before) usedHeldList = product;
           fetched.set(product, der);
           return der;
         },
@@ -233,7 +273,7 @@ export function createClientWithTrust(options, trust) {
       }
       return key;
     };
-    let held = await loadReference();
+    let held = await loadReference(false, signal);
     let key;
     try {
       key = await run(held);
@@ -241,7 +281,7 @@ export function createClientWithTrust(options, trust) {
       // A release published after this client read the list: read the list once more.
       const stale = error instanceof KubeTeeE2eeError && LIST_CHECKS.has(error.check) && trust.now() - held.fetchedAt > REFERENCE_REREAD_AFTER_MS;
       if (!stale) throw error;
-      const again = await loadReference(true);
+      const again = await loadReference(true, signal);
       if (again.version === held.version) throw error;
       key = await run(again);
     }
@@ -257,9 +297,17 @@ export function createClientWithTrust(options, trust) {
     return key;
   }
 
-  async function requestHeaders() {
+  /**
+   * The application's headers, with `ours` set over them. Header names have no case, so they go
+   * through `Headers`: whatever spelling the application used, a name of ours has our value alone.
+   * @param {Record<string, string>} [ours]
+   */
+  async function requestHeaders(ours = {}) {
     const extra = typeof extraHeaders === "function" ? await extraHeaders() : extraHeaders;
-    return { ...(extra ?? {}) };
+    const headers = new Headers(extra ?? {});
+    for (const name of [...OWN_HEADERS, ...Object.keys(ours)]) headers.delete(name);
+    for (const [name, value] of Object.entries(ours)) headers.set(name, value);
+    return headers;
   }
 
   const newNonce = () => toHex(randomBytes(32));
@@ -300,7 +348,7 @@ export function createClientWithTrust(options, trust) {
       if (error instanceof KubeTeeE2eeError) throw error;
       return fail("envelope", "the answer is not an attestation envelope");
     }
-    return verify(envelope, nonce);
+    return verify(envelope, nonce, signal);
   }
 
   function dropOldKeys() {
@@ -348,11 +396,13 @@ export function createClientWithTrust(options, trust) {
     const plaintext = utf8(JSON.stringify(payload));
     const { signal } = init;
     dropOldKeys();
-    if (keys.size === 0) await attest(signal);
 
     let accepted = 0;
     let busy = 0;
     for (;;) {
+      // Also on a later turn of this loop: another request of the page may have dropped keys that
+      // grew old while this one waited.
+      while (keys.size === 0) await attest(signal);
       // A new content key and a new nonce for every document, a second attempt included.
       const nonce = newNonce();
       const recipients = new Map([...keys].map(([kid, entry]) => [kid, entry.key.publicKey]));
@@ -363,8 +413,8 @@ export function createClientWithTrust(options, trust) {
       try {
         response = await fetcher(endpoint + PATH, {
           method: "POST",
-          // Ours last: nothing the application adds can change the content type or the nonce.
-          headers: { ...(await requestHeaders()), "content-type": CONTENT_TYPE, "x-kubetee-e2ee-nonce": nonce },
+          // Nothing the application adds can change the content type or the nonce.
+          headers: await requestHeaders({ "content-type": CONTENT_TYPE, "x-kubetee-e2ee-nonce": nonce }),
           body: document,
           signal,
         });
@@ -373,7 +423,13 @@ export function createClientWithTrust(options, trust) {
       }
       const contentType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
       if (contentType === CONTENT_TYPE) {
-        const text = fromUtf8(await readBody(response));
+        const bytes = await readBody(response);
+        let text;
+        try {
+          text = fromUtf8(bytes);
+        } catch {
+          return fail("response", "the answer is not an encrypted answer document: it is not text");
+        }
         const { meta, body } = await openDocument(text, contentKey, kids);
         return answer(meta, false, single(body));
       }
@@ -384,14 +440,13 @@ export function createClientWithTrust(options, trust) {
         if (accepted >= MAX_NEW_KEYS_PER_REQUEST) {
           fail("key-limit", `${accepted} instances in a row answered that they hold none of this client's keys; the request was not run`);
         }
-        const before = new Set(keys.keys());
         const envelope = body.attestation;
         let inAnswer = envelope !== null && typeof envelope === "object";
         if (inAnswer) {
           // The same checks as for a first attestation, all of them, for the nonce of this request.
           let key;
           try {
-            key = await verify(envelope, nonce);
+            key = await verify(envelope, nonce, signal);
           } catch (error) {
             // The instance that answered has no AMD certificates yet (it has just started). Its
             // envelope is not used. The client asks the gateway itself, as for an answer that
@@ -400,7 +455,9 @@ export function createClientWithTrust(options, trust) {
             inAnswer = false;
             await trust.sleep(1000);
           }
-          if (inAnswer && before.has(key.kid)) {
+          // `kids` are the keys this very document was wrapped to. Another request of the page may
+          // have learned this instance's key in the meantime; that is not this case.
+          if (inAnswer && kids.has(key.kid)) {
             fail("refused", "an instance whose key this request was encrypted to answered that it holds none of the keys", {
               code,
               status: response.status,
@@ -437,13 +494,8 @@ export function createClientWithTrust(options, trust) {
     return `${known[code] ?? "the gateway's encryption layer refused the request"} (${code}); the request is not sent in plain`;
   }
 
-  async function readBody(response) {
-    try {
-      return new Uint8Array(await response.arrayBuffer());
-    } catch (error) {
-      return fail("transport", "the answer could not be read", { cause: error });
-    }
-  }
+  /** The whole body of an answer that is not a stream, up to a bound. */
+  const readBody = (response) => readClear(response, MAX_ANSWER_BYTES);
 
   const single = (body) =>
     async function* () {

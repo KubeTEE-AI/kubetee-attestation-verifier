@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { afterEach, before, test } from "node:test";
 
 import { digest, randomBytes, toBase64Url, toHex, utf8 } from "../src/bytes.mjs";
+import { KubeTeeE2eeError } from "../src/errors.mjs";
 import { jcs } from "../src/jcs.mjs";
 import { createRelay } from "../examples/relay.mjs";
 import { createClient } from "../kubetee-e2ee.mjs";
@@ -151,16 +152,192 @@ test("the relay example passes ciphertext, the 409 and streams through, and adds
   assert.equal((await relay(new Request(`${ENDPOINT}/v1/attestation?nonce=xyz`))).status, 400);
 });
 
+test("the relay example refuses a body over the format's limit and stops with its caller", async () => {
+  const calls = [];
+  const upstream = async (url, init) => {
+    calls.push({ url: String(url), init });
+    return new Response("{}", { headers: { "content-type": "application/json" } });
+  };
+  const relay = createRelay({ apiKey: "sk-test-not-a-key", gateway: "https://gateway.internal.test", fetch: upstream });
+  const post = (body, headers = {}) =>
+    new Request(`${ENDPOINT}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/kubetee-e2ee+json", "x-kubetee-e2ee-nonce": "ab".repeat(32), ...headers }, body });
+  // Over 16 MiB: refused before anything is sent on with the API key.
+  const large = await relay(post(new Uint8Array(16 * 1024 * 1024 + 1)));
+  assert.equal(large.status, 413);
+  assert.equal(calls.length, 0);
+  // A nonce that is not one is not passed on either.
+  assert.equal((await relay(post("{}", { "x-kubetee-e2ee-nonce": "nope" }))).status, 400);
+  assert.equal(calls.length, 0);
+  // The caller's signal goes with the upstream call: a browser that leaves stops the request.
+  const controller = new AbortController();
+  const request = new Request(`${ENDPOINT}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/kubetee-e2ee+json", "x-kubetee-e2ee-nonce": "ab".repeat(32) }, body: "{}", signal: controller.signal });
+  await relay(request);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].init.signal instanceof AbortSignal);
+  controller.abort();
+  assert.equal(calls[0].init.signal.aborted, true);
+});
+
 test("headers of the application are sent, and cannot replace the format's own", async () => {
-  const client = clientFor(world, {
-    headers: async () => ({ authorization: `Bearer ${world.apiKey}`, "content-type": "application/json", "x-kubetee-e2ee-nonce": "00", "x-app-session": "abc" }),
-  });
-  assert.equal((await client.chat(ask())).status, 200);
-  for (const entry of chatRequests(world)) {
-    assert.equal(entry.headers["content-type"], "application/kubetee-e2ee+json");
-    assert.match(entry.headers["x-kubetee-e2ee-nonce"], /^[0-9a-f]{64}$/);
-    assert.equal(entry.headers["x-app-session"], "abc");
+  for (const own of [
+    { "content-type": "application/json", "x-kubetee-e2ee-nonce": "00" },
+    // Header names are not case-sensitive: another spelling must not add a second value.
+    { "Content-Type": "application/json", "X-KubeTEE-E2EE-Nonce": "app" },
+    new Headers({ "Content-Type": "application/json", "X-Kubetee-E2ee-Nonce": "app" }),
+    [["CONTENT-TYPE", "application/json"], ["x-kubetee-e2ee-NONCE", "app"]],
+  ]) {
+    reset();
+    const client = clientFor(world, {
+      headers: async () => {
+        const headers = new Headers(own);
+        headers.set("Authorization", `Bearer ${world.apiKey}`);
+        headers.set("X-App-Session", "abc");
+        return own instanceof Headers || Array.isArray(own) ? headers : { ...own, Authorization: `Bearer ${world.apiKey}`, "X-App-Session": "abc" };
+      },
+    });
+    assert.equal((await client.chat(ask())).status, 200);
+    assert.ok(chatRequests(world).length >= 1);
+    for (const entry of chatRequests(world)) {
+      assert.equal(entry.headers["content-type"], "application/kubetee-e2ee+json");
+      assert.match(entry.headers["x-kubetee-e2ee-nonce"], /^[0-9a-f]{64}$/);
+      assert.equal(entry.headers["x-app-session"], "abc");
+      assert.equal(entry.headers.authorization, `Bearer ${world.apiKey}`);
+    }
   }
+});
+
+test("two requests at once each learn the key of the instance that answered them", async () => {
+  // The client holds the key of instance 0; both requests reach instance 1, which answers 409 to
+  // each. Neither request was encrypted to the key of instance 1, whichever learned it first.
+  const client = clientFor(world);
+  world.route = (request, instances) => instances[0];
+  await client.verify();
+  world.route = (request, instances) => (request.method === "POST" ? instances[1] : instances[0]);
+  const answers = await Promise.all([client.chat(ask("first")), client.chat(ask("second")), client.chat(ask("third"))]);
+  assert.deepEqual(await Promise.all(answers.map(async (answer) => (await answer.json()).choices[0].message.content)), ["echo: first", "echo: second", "echo: third"]);
+  assert.equal(world.decrypted.length, 3);
+});
+
+test("a request that waits while its keys grow old attests again", async () => {
+  // A busy gateway makes one request wait. Meanwhile an hour passes, and another request of the
+  // page drops the old keys and is still waiting for its attestation when the first one goes on.
+  // The first one must attest too, not fail on an empty key set.
+  const clock = clockOf(world);
+  let releaseBusy;
+  let releaseAttestation;
+  const busyGate = new Promise((resolve) => (releaseBusy = resolve));
+  const attestationGate = new Promise((resolve) => (releaseAttestation = resolve));
+  let busyOnce = true;
+  let holdAttestation = false;
+  const client = clientFor(world, {
+    clock,
+    fetch: inTheMiddle(world, {
+      request: async (url, init) => {
+        if (isAttestation(url) && holdAttestation) await attestationGate;
+        if (!isChat(url, init) || !busyOnce) return null;
+        busyOnce = false;
+        await busyGate;
+        return json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_busy" } }, 503, { "retry-after": "1" });
+      },
+    }),
+  });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+  await client.verify();
+  const first = client.chat(ask("first")).then((answer) => answer.status, (error) => error);
+  await tick();
+  pass(clock, 61 * 60 * 1000);
+  holdAttestation = true;
+  const second = client.chat(ask("second")).then((answer) => answer.status, (error) => error);
+  await tick();
+  assert.deepEqual(client.keys(), [], "the second request dropped the keys that are over an hour old");
+  releaseBusy();
+  await tick();
+  releaseAttestation();
+  assert.equal(await first, 200);
+  assert.equal(await second, 200);
+});
+
+test("an answer or a public source that breaks while it is read is a refusal of the library", async () => {
+  // An "encrypted" answer whose body is not text.
+  let client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      request: (url, init) => (isChat(url, init) ? new Response(Uint8Array.of(0xff, 0xfe, 0xfd), { headers: { "content-type": "application/kubetee-e2ee+json" } }) : null),
+    }),
+  });
+  await refused(client.chat(ask()), "response");
+  // The published list, and AMD's list, cut off while they are read.
+  const breaking = () =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.error(new TypeError("network error"));
+        },
+      }),
+    );
+  await refused(clientFor(world, { publicFetch: async (url) => (String(url) === REFERENCE_URL ? breaking() : world.publicFetch(url)) }).chat(ask()), "transport");
+  await refused(clientFor(world, { publicFetch: async (url) => (String(url) === REFERENCE_URL ? world.publicFetch(url) : breaking()) }).chat(ask()), "amd-revocation", /no AMD revocation list/);
+  // The attestation, cut off while it is read.
+  client = clientFor(world, { fetch: inTheMiddle(world, { request: (url) => (isAttestation(url) ? breaking() : null) }) });
+  await refused(client.chat(ask()), "transport");
+  assert.equal(chatRequests(world).filter((entry) => entry.headers["content-type"] !== "application/kubetee-e2ee+json").length, 0);
+});
+
+test("a held revocation list that runs out is read again, not used and not waited out", async () => {
+  const clock = clockOf(world);
+  const genuine = world.revocationList;
+  try {
+    // The list AMD serves now is good for 30 more minutes.
+    world.revocationList = await world.authority.revocationList({ thisUpdate: NOW - 86_400, nextUpdate: NOW + 30 * 60 });
+    const client = clientFor(world, { clock });
+    await client.verify();
+    const reads = () => (world.publicLog ?? []).filter((url) => url !== REFERENCE_URL).length;
+    assert.equal(reads(), 1);
+    // 31 minutes later AMD serves the next list. The held one is past its nextUpdate.
+    pass(clock, 31 * 60 * 1000);
+    world.revocationList = await world.authority.revocationList({ thisUpdate: world.now - 60, nextUpdate: world.now + 30 * 86_400 });
+    await client.verify();
+    assert.equal(reads(), 2, "the list was read again");
+    // And when AMD has no newer list, the stale one is refused: read again, never used.
+    pass(clock, 40 * 86_400 * 1000);
+    await refused(client.verify(), "amd-revocation", /stale|next update|nextUpdate/i);
+  } finally {
+    world.revocationList = genuine;
+  }
+});
+
+test("the caller's signal reaches every fetch, the public sources included", async () => {
+  const controller = new AbortController();
+  const seen = [];
+  const hanging = (url, init) =>
+    new Promise((resolve, reject) => {
+      seen.push(String(url));
+      init?.signal?.addEventListener("abort", () => reject(init.signal.reason));
+    });
+  const client = clientFor(world, { publicFetch: hanging });
+  const pending = client.chat(ask(), { signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(seen.length >= 1, "the client asked for a public source");
+  controller.abort();
+  const outcome = await Promise.race([pending.then(() => "answered", () => "stopped"), new Promise((resolve) => setTimeout(() => resolve("still pending"), 500))]);
+  assert.equal(outcome, "stopped");
+  assert.equal(chatRequests(world).length, 0);
+});
+
+test("one request hands the server a bounded number of documents", async () => {
+  // The worst a server can make of one call: every answer is a genuine 409 of an instance the
+  // client does not know yet, or says the gateway is busy.
+  const large = await makeWorld({ instances: 8 });
+  let next = 0;
+  large.route = () => large.instances[next++ % large.instances.length];
+  let chats = 0;
+  const busyTwice = inTheMiddle(large, {
+    request: (url, init) => (isChat(url, init) && (++chats === 2 || chats === 4) ? json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_busy" } }, 503) : null),
+  });
+  await refused(clientFor(large, { fetch: busyTwice }).chat(ask()), "key-limit");
+  // Five new keys and two waits for a busy gateway: eight documents, each with a key of its own.
+  assert.equal(chats, 8);
+  assert.equal(large.decrypted.length, 0);
+  assertNothingLeaked(large);
 });
 
 // --- a key swapped by the application's server -----------------------------------------------------------------
@@ -717,6 +894,30 @@ test("a cut stream is reported as incomplete", async () => {
   await refused(whole.text(), "stream-cut");
   // A stream cut before its first event.
   await refused(clientFor(world, { fetch: rewritingStream(() => []) }).chat(ask("x", { stream: true })), "plain-answer");
+});
+
+test("a stream that ends in the middle of an event is reported as incomplete", async () => {
+  const client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) => {
+        if (!isChat(url, init) || genuine.headers.get("content-type") !== "text/event-stream") return null;
+        const text = await genuine.text();
+        const events = text.split("\n\n").filter(Boolean);
+        // Three whole events, then half of the fourth, and a clean end of the connection.
+        const cut = events.slice(0, 3).map((event) => event + "\n\n").join("") + events[3].slice(0, Math.floor(events[3].length / 2));
+        return new Response(cut, { headers: { "content-type": "text/event-stream" } });
+      },
+    }),
+  });
+  const answer = await client.chat(ask("one two three four five six seven eight nine ten", { stream: true }));
+  let text = "";
+  await refused(
+    (async () => {
+      for await (const event of answer.events()) text += JSON.parse(event).choices[0].delta.content;
+    })(),
+    "stream-cut",
+  );
+  assert.ok(text.length > 0 && "echo: one two three four five six seven eight nine ten".startsWith(text));
 });
 
 test("a connection that breaks in the middle of a stream is reported as incomplete", async () => {

@@ -291,6 +291,15 @@ export async function openDocument(text, contentKey, kids) {
   return { meta, body };
 }
 
+function isJson(text) {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Opens an encrypted event stream as it arrives. Feed it the bytes of the HTTP body with `push`,
  * call `end` when the body ends. Both return the decrypted pieces of the inner body, in order.
@@ -332,7 +341,18 @@ export class StreamOpener {
 
   /** @returns {Promise<Uint8Array[]>} */
   async end() {
-    const rest = this.buffered.trim() === "" ? [] : await this.push(utf8("\n\n"));
+    let rest = [];
+    if (this.buffered.trim() !== "") {
+      // The connection ended without the blank line that ends an event. What is left is read if it
+      // is a whole event. If it is the beginning of one (a line that is not yet "data:" and JSON),
+      // the stream was cut inside that event: nothing of it is used, and the answer is incomplete.
+      const lines = this.buffered.split(/\r?\n/).filter((line) => line !== "" && !line.startsWith(":"));
+      const begun = lines.length === 1 && ("data:".startsWith(lines[0]) || (lines[0].startsWith("data:") && !isJson(lines[0].slice(5))));
+      if (begun && this.opener && !this.opener.finished) {
+        fail("stream-cut", "the stream ended in the middle of an event: the answer is incomplete");
+      }
+      rest = await this.push(utf8("\n\n"));
+    }
     if (!this.opener) fail("plain-answer", "the stream holds no encrypted answer");
     if (!this.opener.finished) fail("stream-cut", "the stream ended without its end event: the answer is incomplete");
     return rest;

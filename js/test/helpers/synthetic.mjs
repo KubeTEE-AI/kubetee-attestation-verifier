@@ -180,7 +180,23 @@ export async function makeAuthority({ product = "Genoa", now = NOW, intermediate
     return { chipId, chain, report };
   }
 
-  return { product, root: { product, der: arkDer }, askSerial, revocationList, makeChip };
+  /**
+   * An intermediate this authority's root did sign, whose RSA key no library should import: an
+   * even modulus. Only someone who trusts this root can meet it past the signature check; it is
+   * here to show that a key which cannot be imported is a refusal of the library, not a crash.
+   */
+  async function unusableIntermediate() {
+    const modulus = new Uint8Array(385);
+    modulus.fill(0xaa, 1);
+    modulus[1] = 0xc0;
+    modulus[384] = 0x02;
+    const rsa = der.sequence(der.tlv(0x02, modulus), der.tlv(0x02, Uint8Array.of(1, 0, 1)));
+    const spki = der.sequence(der.sequence(der.oid("1.2.840.113549.1.1.1"), der.tlv(0x05, new Uint8Array(0))), der.bitString(rsa));
+    const data = await certificate({ serial: askSerial, subject: `SEV-${product}`, issuer: `ARK-${product}`, issuerKey: ark.privateKey, spki, ...validity });
+    return { cert_type: "ASK", data: [...data] };
+  }
+
+  return { product, root: { product, der: arkDer }, askSerial, revocationList, makeChip, unusableIntermediate };
 }
 
 // --- HPKE, receiver side (RFC 9180 base mode), written independently of the code under test ------------

@@ -185,6 +185,26 @@ await run("attacks are refused in the browser too", async () => {
     }).chat(ask("secret")),
     "amd-chain",
   );
+  // An intermediate, signed by the trusted root, whose RSA key a browser refuses to import.
+  await refused(
+    clientFor(world, {
+      fetch: middle({
+        response: async (genuine, url) => {
+          if (!isAttestation(url)) return null;
+          const envelope = await genuine.json();
+          envelope.evidence.snp.cert_chain[1] = await world.authority.unusableIntermediate();
+          return json(envelope);
+        },
+      }),
+    }).chat(ask("secret")),
+    "amd-chain",
+  );
+  // Two requests at once, and application headers in another letter case.
+  {
+    const mixed = clientFor(world, { headers: { Authorization: `Bearer ${world.apiKey}`, "Content-Type": "application/json", "X-KubeTEE-E2EE-Nonce": "app" } });
+    const answers = await Promise.all([mixed.chat(ask("one")), mixed.chat(ask("two"))]);
+    equal(await Promise.all(answers.map(async (answer) => (await answer.json()).choices[0].message.content)), ["echo: one", "echo: two"], "two requests at once");
+  }
   // The published list, altered or signed by another key.
   await refused(clientFor(world, { publicFetch: attacker.publicFetch }).chat(ask("secret")), "reference-signature");
   // A plain answer; a forged "unsupported" answer.

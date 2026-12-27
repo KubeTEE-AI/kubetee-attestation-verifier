@@ -13,12 +13,46 @@
 //   export const GET = relay;     // .../v1/attestation
 //   export const POST = relay;    // .../v1/chat/completions
 //
-// Add the application's own checks (who is signed in, rate limits, billing) before calling it.
+// THIS FILE DOES NOT KNOW WHO IS CALLING. Put the application's own checks in front of it: who is
+// signed in, how much they may spend, how often they may call. Without them, anyone who can reach
+// the POST route spends the application's API key. The relay cannot see what a request asks for:
+// the model's name is inside the ciphertext. To limit which models a browser can reach, limit them
+// on the API key itself, at the gateway.
 
 const CONTENT_TYPE = "application/kubetee-e2ee+json";
+/** The largest request document the gateway takes (16 MiB). A larger one is not sent on. */
+const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const NONCE = /^[0-9a-f]{64}$/;
 
-// Passed back to the browser. The first four are what the client library reads; the others are for
-// the application's own use (which model answered, what it cost).
+/** Reads a request body up to `limit` bytes; `null` when it is larger. */
+async function readUpTo(request, limit) {
+  if (Number(request.headers.get("content-length") ?? 0) > limit) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const parts = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    parts.push(value);
+  }
+  const body = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) {
+    body.set(part, at);
+    at += part.length;
+  }
+  return body;
+}
+
+// Passed back to the browser. The client library reads `content-type` only (the rest of what it
+// needs is in the body). The others are hints for the application: `retry-after` and the
+// `x-kubetee-e2ee*` headers of the encryption layer, which model answered, and what it cost.
 const RESPONSE_HEADERS = [
   "content-type",
   "retry-after",
@@ -54,8 +88,9 @@ export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch 
     // The attestation: public, no API key. The nonce is the browser's.
     if (request.method === "GET" && url.pathname.endsWith("/v1/attestation")) {
       const nonce = url.searchParams.get("nonce") ?? "";
-      if (!/^[0-9a-f]{64}$/.test(nonce)) return new Response("bad nonce", { status: 400 });
-      return passThrough(await fetch(`${gateway}/v1/attestation?nonce=${nonce}&e2ee=1`));
+      if (!NONCE.test(nonce)) return new Response("bad nonce", { status: 400 });
+      // `signal`: when the browser goes away, the call to the gateway stops with it.
+      return passThrough(await fetch(`${gateway}/v1/attestation?nonce=${nonce}&e2ee=1`, { signal: request.signal }));
     }
 
     // The chat request: ciphertext in, ciphertext out. Plain requests are not relayed on this route.
@@ -63,14 +98,16 @@ export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch 
       if ((request.headers.get("content-type") ?? "").split(";")[0].trim() !== CONTENT_TYPE) {
         return new Response("only encrypted requests are relayed", { status: 415 });
       }
+      const nonce = request.headers.get("x-kubetee-e2ee-nonce") ?? "";
+      if (!NONCE.test(nonce)) return new Response("bad nonce", { status: 400 });
+      const body = await readUpTo(request, MAX_DOCUMENT_BYTES);
+      if (body === null) return new Response("the request is too large", { status: 413 });
       const upstream = await fetch(`${gateway}/v1/chat/completions`, {
         method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": CONTENT_TYPE,
-          "x-kubetee-e2ee-nonce": request.headers.get("x-kubetee-e2ee-nonce") ?? "",
-        },
-        body: await request.arrayBuffer(),
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": CONTENT_TYPE, "x-kubetee-e2ee-nonce": nonce },
+        body,
+        // When the browser goes away, the request to the gateway stops with it.
+        signal: request.signal,
       });
       return passThrough(upstream);
     }

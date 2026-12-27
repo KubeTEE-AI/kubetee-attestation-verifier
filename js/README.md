@@ -68,9 +68,13 @@ values), for an application that wants to show it.
 
 An answer of the gateway is returned, errors included: a wrong API key gives
 `answer.status === 401`, decrypted, not an exception. An exception means there is
-no authenticated answer. For a stream that was cut, `events()` gives what
-arrived and then throws `stream-cut`: what arrived is authentic, the answer is
-incomplete.
+no authenticated answer. For a stream that was cut, between two events or in the
+middle of one, `events()` gives what arrived and then throws `stream-cut`: what
+arrived is authentic, the answer is incomplete.
+
+`chat(payload, { signal })` takes an `AbortSignal`; it stops every call the
+library makes for that request, the two public sources included. Several
+requests may run at once on one client.
 
 `answer.modelGroup` is the model that answered, from the encrypted part of the
 answer. Compare it with the model you asked for: the API key your server adds
@@ -83,7 +87,7 @@ Options of `createClient`:
 |---|---|
 | `gateway` | Required. The gateway's host name. |
 | `endpoint` | Base URL of the relay or of the gateway. `/v1/attestation` and `/v1/chat/completions` are appended. Default `https://<gateway>`. |
-| `headers` | Extra request headers, an object or a function that returns one (your session; or `Authorization` when the page calls the gateway directly with the user's own key). They travel in clear. |
+| `headers` | Extra request headers, anything `new Headers()` takes or a function that returns it (your session; or `Authorization` when the page calls the gateway directly with the user's own key). They travel in clear. `Content-Type` and `X-KubeTEE-E2EE-Nonce` are the library's own, in any spelling. |
 | `fetch` | Used for the calls to `endpoint`. |
 | `publicFetch` | Used for the two public sources: `https://kubetee.ai/.well-known/tee-measurements.json` and AMD's revocation list at `https://kdsintf.amd.com/vcek/v1/<product>/crl`. Browsers may read both directly. Both are signed, so they may also go through your server: a server that withholds them stops the client, and the most it can do otherwise is serve an older copy that is still valid. |
 | `storage` | For example `localStorage`: keeps the highest accepted version of the reference values between visits. |
@@ -113,10 +117,18 @@ What a relay must do, whatever it is written in:
 - `POST .../v1/chat/completions` with `Content-Type:
   application/kubetee-e2ee+json`: add `Authorization: Bearer <API key>`, pass the
   body and the `X-KubeTEE-E2EE-Nonce` header as they are, no query string.
+- Refuse a body over 16 MiB (the gateway's limit) before sending anything on,
+  and stop the call to the gateway when the browser goes away.
 - Return the gateway's status, body and `Content-Type` as they are, without
   buffering a stream. **A 409 answer goes back to the page as it is**: it is how
   the page learns the key of another gateway instance, and the page sends the
   request again by itself.
+
+The relay does not know who is calling. Put your own checks in front of it (who
+is signed in, how much they may spend, how often they may call): without them,
+anyone who can reach the route spends your API key. The relay cannot see which
+model a request asks for, because the name is inside the ciphertext; to limit
+the models a browser can reach, limit them on the API key at the gateway.
 
 ## What your server still sees
 
@@ -159,7 +171,8 @@ content key of its own request (`response`); the instance that answered must be
 one the request was encrypted to; a stream must end with its end event
 (`stream-cut`); anything that is not an encrypted answer is not shown as the
 gateway's answer (`plain-answer`, `refused`); one request accepts at most five
-new keys and is sent at most six times (`key-limit`).
+new keys (`key-limit`) and waits at most twice for a busy gateway, so one call
+sends at most eight request documents, each with a content key of its own.
 
 Stricter than the Rust verifier: only Milan and Genoa roots are pinned (a Turin
 report could not pass the firmware minimum anyway); report versions 3 to 5 only;

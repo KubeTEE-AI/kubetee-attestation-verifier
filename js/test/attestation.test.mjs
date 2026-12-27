@@ -293,6 +293,26 @@ test("an envelope without AMD's certificates is refused, with a reason of its ow
   await assert.rejects(verifyAttestation(env, options(nonce)), (error) => error.check === "amd-chain" && error.code === undefined);
 });
 
+test("a certificate key that cannot be used is a refusal, not a crash", async () => {
+  // An intermediate with an RSA key no implementation should accept (an even modulus). Under the
+  // genuine root it is refused before its key is touched: the root did not sign it.
+  const other = await makeAuthority({});
+  let { nonce, env } = await envelope(async (e) => (e.evidence.snp.cert_chain[1] = await other.unusableIntermediate()));
+  await refused(verifyAttestation(env, options(nonce)), "amd-chain", /did not sign the ASK/);
+  // Signed by the root that is trusted: the key is reached, and refused as part of the chain check.
+  ({ nonce, env } = await envelope(async (e) => (e.evidence.snp.cert_chain[1] = await world.authority.unusableIntermediate())));
+  await refused(verifyAttestation(env, options(nonce)), "amd-chain");
+});
+
+test("negative zero is not a value of the report", async () => {
+  for (const change of [(r) => (r.vmpl = -0), (r) => (r.guest_svn = -0), (r) => (r.report_id_ma[0] = -0), (r) => (r.reported_tcb.tee = -0), (r) => (r.current.major = -0)]) {
+    const nonce = newNonce();
+    const env = await world.instances[0].attest(nonce);
+    change(env.evidence.snp.attestation_report);
+    await assert.rejects(verifyAttestation(env, options(nonce)), (error) => error instanceof KubeTeeE2eeError);
+  }
+});
+
 test("a broken AMD chain is refused", async () => {
   const other = await makeAuthority({});
   const foreign = await other.makeChip();

@@ -58,9 +58,12 @@ export const REPORT_LENGTH = 0x4a0;
 
 const bad = (field, why) => fail("envelope", `attestation_report.${field} ${why}`);
 
+/** 0 to 255. Negative zero is not a byte: a strict reader of the JSON refuses it for an unsigned field. */
+const isByte = (value) => Number.isInteger(value) && !Object.is(value, -0) && value >= 0 && value <= 255;
+
 function integer(node, field, max) {
   const value = node[field];
-  if (!Number.isSafeInteger(value) || value < 0 || value > max) bad(field, "is not an integer in range");
+  if (!Number.isSafeInteger(value) || Object.is(value, -0) || value < 0 || value > max) bad(field, "is not an integer in range");
   return value;
 }
 
@@ -69,7 +72,7 @@ function bytes(node, field, length, label = field) {
   if (!Array.isArray(value) || value.length !== length) bad(label, `is not ${length} bytes`);
   const out = new Uint8Array(length);
   for (let i = 0; i < length; i++) {
-    if (!Number.isInteger(value[i]) || value[i] < 0 || value[i] > 255) bad(label, "holds a value that is not a byte");
+    if (!isByte(value[i])) bad(label, "holds a value that is not a byte");
     out[i] = value[i];
   }
   return out;
@@ -88,7 +91,7 @@ function tcb(node, field) {
     fail("snp-tcb-minimum", `report ${field} carries an fmc version, for which no minimum is published`);
   }
   const part = (name) => {
-    if (!Number.isInteger(value[name]) || value[name] < 0 || value[name] > 255) bad(`${field}.${name}`, "is not a byte");
+    if (!isByte(value[name])) bad(`${field}.${name}`, "is not a byte");
     return value[name];
   };
   return { bootloader: part("bootloader"), tee: part("tee"), snp: part("snp"), microcode: part("microcode") };
@@ -97,7 +100,7 @@ function tcb(node, field) {
 function firmware(node, field) {
   const value = object(node, field);
   const part = (name) => {
-    if (!Number.isInteger(value[name]) || value[name] < 0 || value[name] > 255) bad(`${field}.${name}`, "is not a byte");
+    if (!isByte(value[name])) bad(`${field}.${name}`, "is not a byte");
     return value[name];
   };
   return { major: part("major"), minor: part("minor"), build: part("build") };

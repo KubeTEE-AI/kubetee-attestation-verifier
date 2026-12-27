@@ -124,13 +124,18 @@ async function rsaKey(certificate, role) {
     return fail("amd-chain", `${role}: ${/** @type {Error} */ (error).message}`, { cause: error });
   }
   if (key.kind !== "rsa") fail("amd-chain", `${role} does not carry an RSA key`);
-  return subtle.importKey(
-    "jwk",
-    { kty: "RSA", n: toBase64Url(key.modulus), e: toBase64Url(key.exponent), alg: "PS384", ext: true },
-    { name: "RSA-PSS", hash: "SHA-384" },
-    false,
-    ["verify"],
-  );
+  try {
+    return await subtle.importKey(
+      "jwk",
+      { kty: "RSA", n: toBase64Url(key.modulus), e: toBase64Url(key.exponent), alg: "PS384", ext: true },
+      { name: "RSA-PSS", hash: "SHA-384" },
+      false,
+      ["verify"],
+    );
+  } catch (error) {
+    // An implementation that checks RSA keys when it imports them.
+    return fail("amd-chain", `${role} carries an RSA key that cannot be used`, { cause: error });
+  }
 }
 
 /** `issuer` signed `certificate`, with AMD's algorithm and under its own name. */
@@ -249,10 +254,12 @@ export async function verifyHardwareReport(reportNode, chainNode, { now, roots =
   requireValid(ask, "ASK", now);
   requireValid(vcek, "VCEK", now);
 
+  // Each key is taken from its certificate only after that certificate's own signature verified
+  // under the key above it: no key that the chain does not vouch for is imported or used.
   const arkKey = await rsaKey(ark, "ARK");
-  const askKey = await rsaKey(ask, "ASK");
   await requireSignedBy(ark, "ARK", ark, "ARK", arkKey);
   await requireSignedBy(ask, "ASK", ark, "ARK", arkKey);
+  const askKey = await rsaKey(ask, "ASK");
   await requireSignedBy(vcek, "VCEK", ask, "ASK", askKey);
 
   requireVcekBindsReport(vcek, report);
@@ -264,7 +271,12 @@ export async function verifyHardwareReport(reportNode, chainNode, { now, roots =
     fail("amd-chain", `VCEK: ${/** @type {Error} */ (error).message}`, { cause: error });
   }
   if (leafKey.kind !== "p384") fail("amd-chain", "VCEK does not carry a P-384 key");
-  const vcekKey = await subtle.importKey("raw", leafKey.point, { name: "ECDSA", namedCurve: "P-384" }, false, ["verify"]);
+  let vcekKey;
+  try {
+    vcekKey = await subtle.importKey("raw", leafKey.point, { name: "ECDSA", namedCurve: "P-384" }, false, ["verify"]);
+  } catch (error) {
+    fail("amd-chain", "VCEK carries a P-384 key that cannot be used", { cause: error });
+  }
   const signed = encodeReport(report).subarray(0, SIGNED_LENGTH);
   if (!(await subtle.verify({ name: "ECDSA", hash: "SHA-384" }, vcekKey, reportSignature(report), signed))) {
     fail("report-signature", "the report signature does not verify against the VCEK");
