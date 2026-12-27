@@ -3,7 +3,8 @@
 Independent, **fail-closed** verifier for KubeTEE TEE attestation. A third
 party — Chutes, SayGM, gm-miner, an auditor — can run this to confirm a KubeTEE
 gateway's TEE evidence **without trusting any KubeTEE-owned endpoint**. It has
-two commands, for the two things a client can check:
+three commands, for the two things a client can check, the gateway and the
+backend:
 
 * `verify` checks the **gateway**: the AMD SEV-SNP attestation envelope served
   at `GET /v1/attestation` (binding label `kubetee.attestation.v2`), against
@@ -11,9 +12,13 @@ two commands, for the two things a client can check:
 * `verify-backend` checks the **backend that served a request**: the Intel TDX
   evidence the gateway returns in the `X-KubeTEE-Backend-Evidence` response
   header, against Intel's root of trust and the signed registry.
+* `verify-headers` checks the **gateway evidence that came back with an
+  answer**, in the response headers of a request with `X-KubeTEE-Nonce`. It is
+  the same AMD evidence, minted for that request, without the two documents
+  that only `/v1/attestation` carries.
 
-Each command prints its own verdict, and neither covers the other: a full check
-of a request runs both.
+Each command prints its own verdict, and none covers another: a full check of a
+request runs `verify` and `verify-backend`.
 
 ## What it proves
 
@@ -38,7 +43,9 @@ of a request runs both.
 | 7 | **TLS key custody** | the TLS leaf's SPKI is the quote-bound per-boot key itself, so the serving key was generated in the guest and no KBS-released copy exists | the hardware quote |
 | 13 | **AMD revocation** | AMD's product CRL (from KDS, or `--amd-crl`) is signed by the pinned ARK, current (`thisUpdate ≤ now < nextUpdate`) and lists neither the ARK nor the intermediate (ASK or ASVK); a missing, stale or unauthenticated CRL is a FAIL | AMD root key (built into `sev`) |
 
-Rows 1 to 13 are `verify` (the gateway envelope). Rows 14 to 17, with the
+Rows 1 to 13 are `verify` (the gateway envelope). `verify-headers` runs rows 1,
+2, 4, 6 to 11 and 13, row 3 against the nonce you pass and without the keyset
+document, and the signature of row 5. Rows 14 to 17, with the
 registry part of rows 4 and 12, are `verify-backend`; `verify` also runs 14 to
 17 on an envelope that relays a backend node (see
 [The relayed-node form](#the-relayed-node-form-in-verify)), and row 18 on
@@ -370,8 +377,10 @@ evidence of the backend it sent *this* request to is behaviour of the measured
 gateway code.
 
 `--backend-evidence` takes a file with the header value as served; the decoded
-JSON object and the whole header line (`X-KubeTEE-Backend-Evidence: …`) are
-read the same way. `--nonce` must come from your own request. The response
+JSON object, the whole header line (`X-KubeTEE-Backend-Evidence: …`) and the
+saved response headers (`curl -D FILE`) are read the same way. In the headers
+the value may come [in parts](#the-two-forms-of-the-header-evidence). `--nonce`
+must come from your own request. The response
 echoes a nonce in several places; a verifier that took it from there would
 accept a quote minted for anyone.
 
@@ -539,6 +548,57 @@ Library callers use `decode_backend_evidence` and `verify_backend_evidence`
 no network call: the caller passes
 `IntelCollateralInput::Collateral`, or `IntelCollateralInput::Unavailable`
 with a reason, which fails the quote check.
+
+## Verify the gateway evidence in the response headers
+
+The gateway also returns its own fresh SEV-SNP evidence with every answer to a
+request that carries `X-KubeTEE-Nonce`. `verify-headers` checks it:
+
+```bash
+nonce=$(openssl rand -hex 32)
+curl -sS -D headers.txt -o answer.json https://llm.kubetee.ai/v1/chat/completions \
+  -H "Authorization: Bearer $KUBETEE_API_KEY" -H "Content-Type: application/json" \
+  -H "X-KubeTEE-Nonce: $nonce" -H "X-KubeTEE-Evidence-Format: compact" \
+  -d '{"model": "'"$MODEL"'", "max_tokens": 8, "messages": [{"role": "user", "content": "Reply with: ok"}]}'
+kubetee-attestation-verifier verify-headers \
+  --headers headers.txt --nonce "$nonce" --reference reference.json
+```
+
+`--headers` takes the header text of one answer. Text after the headers, as
+`curl -i` writes it, is refused, because a line of an answer must not be read as
+a header. Pass `--tls-leaf` with the leaf of the connection the answer came over
+to check that its key is the one the report binds; without it the verdict names
+`TLS key custody` as not proven. The exit codes are
+[those of `verify-backend`](#exit-codes-of-verify-backend).
+
+The headers carry the digest of the keyset and `HOST_DATA`, and not the keyset
+or the InitData document, so `keyset` and `deployment config` are always named
+as not proven and the exit code of a run without a FAIL is `3`. `verify` checks
+both, on the envelope of `/v1/attestation`.
+
+### The two forms of the header evidence
+
+`X-KubeTEE-Attestation-SNP-Encoding` names the form. Both carry the same signed
+report and the same certificates, and get the same checks:
+
+| Encoding | Headers | Longest value |
+|---|---|---|
+| `base64url-json` (the default) | `X-KubeTEE-Attestation-SNP`: base64url of the JSON object `evidence.snp`, with bytes written as lists of numbers | about 26,000 characters |
+| `base64url-parts` (for a request with `X-KubeTEE-Evidence-Format: compact`) | `…-SNP-Report`: base64url of the 1,184 report bytes; `…-SNP-Certs`: the certificate types in order, `VCEK,ASK,ARK`, or `none`; `…-SNP-Cert-1` and so on: base64url of each DER certificate | about 2,200 characters |
+
+Some HTTP clients refuse a long header value and drop the whole answer: aiohttp
+with its default settings stops at 8,190 bytes. The compact form is for them. A
+gateway that does not know the request header ignores it and serves the default.
+
+In the compact form any other value above 6,000 characters comes in parts:
+`X-KubeTEE-Backend-Evidence-Part-1` to `-Part-N`, with
+`X-KubeTEE-Backend-Evidence-Parts: N;sha256=<hex>`. The parts joined in order
+are the value the default form would send, and the digest is over that value.
+The digest is not signed. It shows a cut or mixed answer early; what is trusted
+is still the signature inside the evidence.
+
+A missing, repeated, left-over or malformed header, or headers of both forms in
+one answer, is an input error (exit code `2`), never a check on less evidence.
 
 ## AMD revocation (CRL)
 
@@ -1092,6 +1152,13 @@ record (the registry published on 2026-12-08), a flipped quote byte, missing
 collateral, an unsigned or edited registry, an unlisted or revoked PIID,
 InitData that does not hash to `MRCONFIGID`, and JSON registers of a listed
 machine added to another machine's evidence each fail for their own reason.
+
+`tests/fixtures/evidence_headers/` holds response headers in both forms, written
+by the gateway's own code from two captures that are already in this repository;
+`SOURCES.md` there names them. `tests/evidence_headers.rs` checks that both forms
+give the same report, certificates and verdict, and that a cut, repeated,
+left-over or mixed header, another nonce, a changed report or certificate and
+another TLS leaf are refused.
 
 `tests/fixtures/amd/` holds AMD's Milan, Genoa and Turin CRLs and ASVKs from
 KDS and the Trustee project's VLEK-signed sample report, with their sources

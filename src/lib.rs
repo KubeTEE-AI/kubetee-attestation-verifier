@@ -6,7 +6,9 @@
 //! can run to independently confirm a KubeTEE gateway's TEE evidence without
 //! trusting any KubeTEE-owned endpoint. [`verify`] checks the gateway
 //! envelope; [`verify_backend_evidence`] checks the backend evidence a
-//! request returns in `X-KubeTEE-Backend-Evidence` ([`backend_evidence`]).
+//! request returns in `X-KubeTEE-Backend-Evidence` ([`backend_evidence`]);
+//! [`verify_gateway_evidence`] checks the gateway evidence a request returns
+//! in its response headers, in either form ([`evidence_headers`]).
 //!
 //!   1. **AMD chain** — ARK→ASK→VCEK from AMD KDS (or the envelope's
 //!      `cert_chain`), or ARK→ASVK→VLEK from the envelope when the caller
@@ -55,6 +57,7 @@ pub mod backend_evidence;
 pub mod binding;
 pub mod ear;
 pub mod envelope;
+pub mod evidence_headers;
 pub mod exported_authenticator;
 pub mod intel_pcs;
 pub mod kds;
@@ -77,6 +80,10 @@ pub use binding::{
 };
 pub use ear::EarVerificationPolicy;
 pub use envelope::{CertEntry, Envelope, KeyPossession, ParseError, SnpReport, parse_envelope};
+pub use evidence_headers::{
+    GatewayEvidence, GatewayEvidenceInput, GatewayVerdict, HeaderError, header_value,
+    read_gateway_evidence, verify_gateway_evidence,
+};
 pub use registry::{
     GENESIS_PREVIOUS, Record, RegistryError, SNP_MACHINE_IDENTITY_SCHEMA, SnpActiveIdentity,
     SnpIdentityCapture, SnpIdentityMatch, SnpMachineCustody, SnpMachineIdentity, SnpReleaseMatch,
@@ -445,56 +452,50 @@ pub(crate) fn authenticate_registry(
     }
 }
 
-pub fn verify(input: &VerifyInput<'_>) -> Verdict {
-    let mut lines = Vec::new();
+/// The AMD report and what endorses it, for [`amd_report_steps`].
+pub(crate) struct AmdReportInput<'a> {
+    pub report: &'a SnpReport,
+    /// The chain served with the report; read when `pems` is `None`.
+    pub cert_chain: &'a [CertEntry],
+    /// ARK, ASK/ASVK and VCEK/VLEK as PEM (AMD KDS or operator files).
+    pub pems: Option<(&'a str, &'a str, &'a str)>,
+    pub accepted_signing_keys: AcceptedSigningKeys,
+    pub amd_crl: AmdCrlInput<'a>,
+}
+
+/// Checks 1, 2 and 13: the AMD chain, the report signature and the product
+/// CRL, one line per step. Returns true only when all of them hold.
+pub(crate) fn amd_report_steps(
+    input: &AmdReportInput<'_>,
+    now: &str,
+    lines: &mut Vec<String>,
+) -> bool {
     let fail = |lines: &mut Vec<String>, msg: String| {
         lines.push(format!("FAIL {msg}"));
     };
-    let now = input
-        .now_iso
-        .map(str::to_string)
-        .unwrap_or_else(registry::now_iso_utc);
-
-    // The explicit protocol label must match the cryptosystem the verifier
-    // reconstructed; an otherwise-valid quote cannot silently relabel v2.
-    if input.envelope.report_data_input != PURPOSE_V2 {
-        fail(
-            &mut lines,
-            format!(
-                "protocol-label report_data_input {:?} is not {:?}",
-                input.envelope.report_data_input, PURPOSE_V2
-            ),
-        );
-    } else {
-        lines.push(format!(
-            "PASS protocol-label report_data_input = {PURPOSE_V2}"
-        ));
-    }
-
     // (1)+(2) AMD chain + report signature. Prefer explicit PEMs (AMD KDS /
     // offline), else self-contained: derive the chain from the envelope's own
     // `cert_chain` (gateway 1.110.2-kubetee.6 delivers the full chain). The
     // verification time is the one every other check uses.
-    let now_unix =
-        time::OffsetDateTime::parse(&now, &time::format_description::well_known::Rfc3339)
-            .ok()
-            .and_then(|t| u64::try_from(t.unix_timestamp()).ok());
+    let now_unix = time::OffsetDateTime::parse(now, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .and_then(|t| u64::try_from(t.unix_timestamp()).ok());
     let snp_result = match now_unix {
         None => Err(snp::SnpError::Validity(format!(
             "verification time {now:?} is not RFC 3339 (fail-closed)"
         ))),
-        Some(now_unix) => match (input.ark_pem, input.ask_pem, input.vcek_pem) {
-            (Some(a), Some(s), Some(v)) => snp::verify_snp_endorsed(
-                &input.envelope.snp,
+        Some(now_unix) => match input.pems {
+            Some((a, s, v)) => snp::verify_snp_endorsed(
+                input.report,
                 a,
                 s,
                 v,
                 input.accepted_signing_keys,
                 now_unix,
             ),
-            _ => snp::verify_snp_from_envelope(
-                &input.envelope.snp,
-                &input.envelope.cert_chain,
+            None => snp::verify_snp_from_envelope(
+                input.report,
+                input.cert_chain,
                 input.accepted_signing_keys,
                 now_unix,
             ),
@@ -522,7 +523,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             Some(verified)
         }
         Err(e) => {
-            fail(&mut lines, format!("amd-chain: {e}"));
+            fail(lines, format!("amd-chain: {e}"));
             None
         }
     };
@@ -531,7 +532,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     // current and must not list the ARK or the intermediate (ASK/ASVK). A
     // revoked, stale, unauthenticated or missing CRL leaves the report
     // unverified for every check below.
-    let snp_verified = match (&endorsed, now_unix) {
+    match (&endorsed, now_unix) {
         (Some(verified), Some(now_unix)) => match amd_revocation(input.amd_crl, verified, now_unix)
         {
             Ok(line) => {
@@ -539,7 +540,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
                 true
             }
             Err(e) => {
-                fail(&mut lines, format!("amd-revocation: {e}"));
+                fail(lines, format!("amd-revocation: {e}"));
                 false
             }
         },
@@ -547,7 +548,264 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             lines.push("SKIP amd-revocation amd-chain-unverified".to_string());
             false
         }
+    }
+}
+
+/// The signed reference and the report it is compared with, for
+/// [`reference_steps`].
+pub(crate) struct ReferenceInput<'a> {
+    pub report: &'a SnpReport,
+    /// What [`amd_report_steps`] returned for this report.
+    pub report_verified: bool,
+    pub reference: Option<&'a serde_json::Value>,
+    pub signing_key_b64url: Option<&'a str>,
+    pub min_reference_version: Option<u64>,
+}
+
+/// Checks 4, 6 and 8 to 11: the reference signature and freshness, the launch
+/// measurement, the machine identity, the guest policy, the VMPL and the TCB
+/// minimum, one line per step. Returns true when the reference pins the
+/// machine and the report's chip is on its list.
+pub(crate) fn reference_steps(
+    input: &ReferenceInput<'_>,
+    now: &str,
+    lines: &mut Vec<String>,
+) -> bool {
+    let mut machine_pinned = false;
+    let fail = |lines: &mut Vec<String>, msg: String| {
+        lines.push(format!("FAIL {msg}"));
     };
+    // Whether a pinned key authenticated the reference; the platform lines
+    // below say "signed" only then.
+    let mut reference_authenticated = false;
+    if let Some(reference) = input.reference {
+        // Authenticate the expectation document BEFORE extracting any machine
+        // identity from it: a policy=required identity pin must come from a
+        // reference whose Ed25519 signature verifies against an externally
+        // pinned key. A tampered or unauthenticated identity block must never
+        // mint an identity PASS (fail-closed).
+        let signature_check = input
+            .signing_key_b64url
+            .map(|key| verify_registry_signature(reference, key));
+        match &signature_check {
+            Some(Ok(())) => lines.push("PASS reference-signature ed25519".to_string()),
+            Some(Err(e)) => fail(lines, format!("reference-signature: {e}")),
+            None => {}
+        }
+        let identity_present = reference.pointer("/attestation/machine_identity").is_some()
+            || reference.pointer("/attestation/machine_custody").is_some();
+        reference_authenticated = matches!(&signature_check, Some(Ok(())));
+        // The document's own version, status and not_before, read only from
+        // an authenticated document. A caller-supplied floor cannot be
+        // honoured against a document no pinned key authenticated.
+        match (&signature_check, input.min_reference_version) {
+            (Some(Ok(())), floor) => {
+                match registry::verify_reference_freshness(reference, floor, now) {
+                    Ok(fresh) => lines.push(format!(
+                        "PASS reference-anti-rollback version {} status active not_before {} floor {floor:?}",
+                        fresh.version, fresh.not_before
+                    )),
+                    Err(e) => fail(lines, rejection(&e)),
+                }
+            }
+            (Some(Err(_)), _) => {
+                lines.push("SKIP reference-anti-rollback reference-unauthenticated".to_string())
+            }
+            (None, Some(_)) => fail(
+                lines,
+                "reference-anti-rollback: a reference version floor needs a pinned signing key (fail-closed)"
+                    .to_string(),
+            ),
+            (None, None) => {
+                lines.push("SKIP reference-anti-rollback reference-unauthenticated".to_string())
+            }
+        }
+        if input.report_verified {
+            match registry::match_snp_release(input.report, reference) {
+                Ok(admitted) => {
+                    lines.push(reference_measurement_pass(
+                        &admitted,
+                        reference_authenticated,
+                    ));
+                    if identity_present && !reference_authenticated {
+                        match &signature_check {
+                            // The FAIL reference-signature line above already
+                            // makes the verdict fail; withhold the identity
+                            // decision rather than deriving it from input an
+                            // attacker can edit.
+                            Some(_) => lines.push(
+                                "SKIP snp-machine-identity reference-unauthenticated".to_string(),
+                            ),
+                            None => {
+                                // The FAIL reason must describe the ACTUAL
+                                // document shape. Identity-expectation wording
+                                // applies only to a non-null `machine_identity`
+                                // object; a custody-only shape is the
+                                // both-or-neither contract violation and a
+                                // present-but-null (or otherwise non-object)
+                                // identity block is malformed. Every arm fails
+                                // closed — never an identity PASS from a
+                                // reference no pinned key authenticated.
+                                let identity_node =
+                                    reference.pointer("/attestation/machine_identity");
+                                match identity_node {
+                                    Some(node) if node.is_object() => fail(
+                                        lines,
+                                        "snp-machine-identity: policy=required identity \
+                                         expectation is unauthenticated without a pinned \
+                                         signing key (fail-closed)"
+                                            .to_string(),
+                                    ),
+                                    Some(_) => fail(
+                                        lines,
+                                        "snp-machine-identity: malformed: machine_identity \
+                                         must be a non-null object (fail-closed)"
+                                            .to_string(),
+                                    ),
+                                    None => fail(
+                                        lines,
+                                        "snp-machine-custody: machine_custody and \
+                                         machine_identity must either both be present or \
+                                         both be absent (fail-closed)"
+                                            .to_string(),
+                                    ),
+                                }
+                            }
+                        }
+                    } else {
+                        match registry::match_snp_machine_identity(input.report, reference) {
+                            Ok(registry::SnpIdentityMatch::Pinned { chip_id }) => {
+                                machine_pinned = true;
+                                lines.push(format!(
+                                    "PASS snp-machine-identity chip_id allowlisted chip_id={chip_id}"
+                                ))
+                            }
+                            Ok(registry::SnpIdentityMatch::Unpinned) => lines.push(
+                                "PASS snp-machine-identity UNPINNED legacy reference (chip_id not checked)"
+                                    .to_string(),
+                            ),
+                            Err(e) => fail(lines, rejection(&e)),
+                        }
+                    }
+                }
+                Err(e) => {
+                    fail(lines, format!("reference-measurement: {e}"));
+                    // Same SKIP diagnostic as the amd-report-unverified path:
+                    // the identity decision is withheld (never an identity
+                    // PASS, never a silent omission) when the reference does
+                    // not measure this report.
+                    lines
+                        .push("SKIP snp-machine-identity reference-measurement-failed".to_string());
+                }
+            }
+        } else {
+            match registry::match_snp_release(input.report, reference) {
+                Ok(admitted) => lines.push(reference_measurement_pass(
+                    &admitted,
+                    reference_authenticated,
+                )),
+                Err(e) => fail(lines, format!("reference-measurement: {e}")),
+            }
+            lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
+        }
+    }
+    // (4b) Guest policy, VMPL and TCB minimum. The AMD report signature covers
+    // these report fields; the debug and migration-agent bits and VMPL 0 hold
+    // with or without a reference, and a reference adds the exact signed
+    // policy and the signed TCB minimum.
+    let report = input.report;
+    // A reference no pinned key authenticated (its signature failed, or
+    // --no-reference-signature) is named as such, never as "signed".
+    let source = reference_source(reference_authenticated);
+    match registry::check_snp_guest_invariants(report) {
+        Err(e) => fail(lines, rejection(&e)),
+        Ok(()) => match input.reference {
+            Some(reference) => {
+                match registry::match_snp_guest_policy(report, reference) {
+                    Ok(policy) => lines.push(format!(
+                        "PASS snp-guest-policy 0x{policy:016x} equals the {source} guest_policy; debug and migrate_ma disabled"
+                    )),
+                    Err(e) => fail(lines, rejection(&e)),
+                }
+                match registry::match_snp_vmpl(report, reference) {
+                    Ok(vmpl) => {
+                        lines.push(format!("PASS snp-vmpl {vmpl} equals the {source} vmpl"))
+                    }
+                    Err(e) => fail(lines, rejection(&e)),
+                }
+                match registry::match_snp_tcb_minimum(report, reference) {
+                    Ok(minimum) => {
+                        let reported = report.reported_tcb;
+                        lines.push(format!(
+                            "PASS snp-tcb-minimum reported_tcb bootloader={} tee={} snp={} microcode={} \
+                             >= {source} minimum bootloader={} tee={} snp={} microcode={}; \
+                             committed_tcb, launch_tcb and current_tcb also meet it",
+                            reported.bootloader.unwrap_or(0),
+                            reported.tee,
+                            reported.snp,
+                            reported.microcode.unwrap_or(0),
+                            minimum.bootloader,
+                            minimum.tee,
+                            minimum.snp,
+                            minimum.microcode
+                        ))
+                    }
+                    Err(e) => fail(lines, rejection(&e)),
+                }
+            }
+            None => {
+                lines.push(format!(
+                    "PASS snp-guest-policy 0x{:016x} debug and migrate_ma disabled (no reference supplied)",
+                    report.policy
+                ));
+                lines.push("PASS snp-vmpl 0 (no reference supplied)".to_string());
+            }
+        },
+    }
+    machine_pinned
+}
+
+pub fn verify(input: &VerifyInput<'_>) -> Verdict {
+    let mut lines = Vec::new();
+    let fail = |lines: &mut Vec<String>, msg: String| {
+        lines.push(format!("FAIL {msg}"));
+    };
+    let now = input
+        .now_iso
+        .map(str::to_string)
+        .unwrap_or_else(registry::now_iso_utc);
+
+    // The explicit protocol label must match the cryptosystem the verifier
+    // reconstructed; an otherwise-valid quote cannot silently relabel v2.
+    if input.envelope.report_data_input != PURPOSE_V2 {
+        fail(
+            &mut lines,
+            format!(
+                "protocol-label report_data_input {:?} is not {:?}",
+                input.envelope.report_data_input, PURPOSE_V2
+            ),
+        );
+    } else {
+        lines.push(format!(
+            "PASS protocol-label report_data_input = {PURPOSE_V2}"
+        ));
+    }
+
+    // (1)+(2)+(1b) AMD chain, report signature and revocation.
+    let snp_verified = amd_report_steps(
+        &AmdReportInput {
+            report: &input.envelope.snp,
+            cert_chain: &input.envelope.cert_chain,
+            pems: match (input.ark_pem, input.ask_pem, input.vcek_pem) {
+                (Some(ark), Some(ask), Some(vcek)) => Some((ark, ask, vcek)),
+                _ => None,
+            },
+            accepted_signing_keys: input.accepted_signing_keys,
+            amd_crl: input.amd_crl,
+        },
+        &now,
+        &mut lines,
+    );
 
     // Optional boot EAR: absence changes nothing; presence requires an
     // externally pinned AS policy. Never use the token to waive a failed AMD
@@ -593,191 +851,17 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
     }
 
     // (4) Reference measurement match.
-    // Whether a pinned key authenticated the reference; the platform lines
-    // below say "signed" only then.
-    let mut reference_authenticated = false;
-    if let Some(reference) = input.snp_reference {
-        // Authenticate the expectation document BEFORE extracting any machine
-        // identity from it: a policy=required identity pin must come from a
-        // reference whose Ed25519 signature verifies against an externally
-        // pinned key. A tampered or unauthenticated identity block must never
-        // mint an identity PASS (fail-closed).
-        let signature_check = input
-            .signing_key_b64url
-            .map(|key| verify_registry_signature(reference, key));
-        match &signature_check {
-            Some(Ok(())) => lines.push("PASS reference-signature ed25519".to_string()),
-            Some(Err(e)) => fail(&mut lines, format!("reference-signature: {e}")),
-            None => {}
-        }
-        let identity_present = reference.pointer("/attestation/machine_identity").is_some()
-            || reference.pointer("/attestation/machine_custody").is_some();
-        reference_authenticated = matches!(&signature_check, Some(Ok(())));
-        // The document's own version, status and not_before, read only from
-        // an authenticated document. A caller-supplied floor cannot be
-        // honoured against a document no pinned key authenticated.
-        match (&signature_check, input.min_reference_version) {
-            (Some(Ok(())), floor) => {
-                match registry::verify_reference_freshness(reference, floor, &now) {
-                    Ok(fresh) => lines.push(format!(
-                        "PASS reference-anti-rollback version {} status active not_before {} floor {floor:?}",
-                        fresh.version, fresh.not_before
-                    )),
-                    Err(e) => fail(&mut lines, rejection(&e)),
-                }
-            }
-            (Some(Err(_)), _) => {
-                lines.push("SKIP reference-anti-rollback reference-unauthenticated".to_string())
-            }
-            (None, Some(_)) => fail(
-                &mut lines,
-                "reference-anti-rollback: a reference version floor needs a pinned signing key (fail-closed)"
-                    .to_string(),
-            ),
-            (None, None) => {
-                lines.push("SKIP reference-anti-rollback reference-unauthenticated".to_string())
-            }
-        }
-        if snp_verified {
-            match registry::match_snp_release(&input.envelope.snp, reference) {
-                Ok(admitted) => {
-                    lines.push(reference_measurement_pass(
-                        &admitted,
-                        reference_authenticated,
-                    ));
-                    if identity_present && !reference_authenticated {
-                        match &signature_check {
-                            // The FAIL reference-signature line above already
-                            // makes the verdict fail; withhold the identity
-                            // decision rather than deriving it from input an
-                            // attacker can edit.
-                            Some(_) => lines.push(
-                                "SKIP snp-machine-identity reference-unauthenticated".to_string(),
-                            ),
-                            None => {
-                                // The FAIL reason must describe the ACTUAL
-                                // document shape. Identity-expectation wording
-                                // applies only to a non-null `machine_identity`
-                                // object; a custody-only shape is the
-                                // both-or-neither contract violation and a
-                                // present-but-null (or otherwise non-object)
-                                // identity block is malformed. Every arm fails
-                                // closed — never an identity PASS from a
-                                // reference no pinned key authenticated.
-                                let identity_node =
-                                    reference.pointer("/attestation/machine_identity");
-                                match identity_node {
-                                    Some(node) if node.is_object() => fail(
-                                        &mut lines,
-                                        "snp-machine-identity: policy=required identity \
-                                         expectation is unauthenticated without a pinned \
-                                         signing key (fail-closed)"
-                                            .to_string(),
-                                    ),
-                                    Some(_) => fail(
-                                        &mut lines,
-                                        "snp-machine-identity: malformed: machine_identity \
-                                         must be a non-null object (fail-closed)"
-                                            .to_string(),
-                                    ),
-                                    None => fail(
-                                        &mut lines,
-                                        "snp-machine-custody: machine_custody and \
-                                         machine_identity must either both be present or \
-                                         both be absent (fail-closed)"
-                                            .to_string(),
-                                    ),
-                                }
-                            }
-                        }
-                    } else {
-                        match registry::match_snp_machine_identity(&input.envelope.snp, reference) {
-                            Ok(registry::SnpIdentityMatch::Pinned { chip_id }) => lines
-                                .push(format!(
-                                    "PASS snp-machine-identity chip_id allowlisted chip_id={chip_id}"
-                                )),
-                            Ok(registry::SnpIdentityMatch::Unpinned) => lines.push(
-                                "PASS snp-machine-identity UNPINNED legacy reference (chip_id not checked)"
-                                    .to_string(),
-                            ),
-                            Err(e) => fail(&mut lines, rejection(&e)),
-                        }
-                    }
-                }
-                Err(e) => {
-                    fail(&mut lines, format!("reference-measurement: {e}"));
-                    // Same SKIP diagnostic as the amd-report-unverified path:
-                    // the identity decision is withheld (never an identity
-                    // PASS, never a silent omission) when the reference does
-                    // not measure this report.
-                    lines
-                        .push("SKIP snp-machine-identity reference-measurement-failed".to_string());
-                }
-            }
-        } else {
-            match registry::match_snp_release(&input.envelope.snp, reference) {
-                Ok(admitted) => lines.push(reference_measurement_pass(
-                    &admitted,
-                    reference_authenticated,
-                )),
-                Err(e) => fail(&mut lines, format!("reference-measurement: {e}")),
-            }
-            lines.push("SKIP snp-machine-identity amd-report-unverified".to_string());
-        }
-    }
-    // (4b) Guest policy, VMPL and TCB minimum. The AMD report signature covers
-    // these report fields; the debug and migration-agent bits and VMPL 0 hold
-    // with or without a reference, and a reference adds the exact signed
-    // policy and the signed TCB minimum.
-    let report = &input.envelope.snp;
-    // A reference no pinned key authenticated (its signature failed, or
-    // --no-reference-signature) is named as such, never as "signed".
-    let source = reference_source(reference_authenticated);
-    match registry::check_snp_guest_invariants(report) {
-        Err(e) => fail(&mut lines, rejection(&e)),
-        Ok(()) => match input.snp_reference {
-            Some(reference) => {
-                match registry::match_snp_guest_policy(report, reference) {
-                    Ok(policy) => lines.push(format!(
-                        "PASS snp-guest-policy 0x{policy:016x} equals the {source} guest_policy; debug and migrate_ma disabled"
-                    )),
-                    Err(e) => fail(&mut lines, rejection(&e)),
-                }
-                match registry::match_snp_vmpl(report, reference) {
-                    Ok(vmpl) => {
-                        lines.push(format!("PASS snp-vmpl {vmpl} equals the {source} vmpl"))
-                    }
-                    Err(e) => fail(&mut lines, rejection(&e)),
-                }
-                match registry::match_snp_tcb_minimum(report, reference) {
-                    Ok(minimum) => {
-                        let reported = report.reported_tcb;
-                        lines.push(format!(
-                            "PASS snp-tcb-minimum reported_tcb bootloader={} tee={} snp={} microcode={} \
-                             >= {source} minimum bootloader={} tee={} snp={} microcode={}; \
-                             committed_tcb, launch_tcb and current_tcb also meet it",
-                            reported.bootloader.unwrap_or(0),
-                            reported.tee,
-                            reported.snp,
-                            reported.microcode.unwrap_or(0),
-                            minimum.bootloader,
-                            minimum.tee,
-                            minimum.snp,
-                            minimum.microcode
-                        ))
-                    }
-                    Err(e) => fail(&mut lines, rejection(&e)),
-                }
-            }
-            None => {
-                lines.push(format!(
-                    "PASS snp-guest-policy 0x{:016x} debug and migrate_ma disabled (no reference supplied)",
-                    report.policy
-                ));
-                lines.push("PASS snp-vmpl 0 (no reference supplied)".to_string());
-            }
+    reference_steps(
+        &ReferenceInput {
+            report: &input.envelope.snp,
+            report_verified: snp_verified,
+            reference: input.snp_reference,
+            signing_key_b64url: input.signing_key_b64url,
+            min_reference_version: input.min_reference_version,
         },
-    }
+        &now,
+        &mut lines,
+    );
 
     // (4c) Intel DCAP on a relayed TDX backend quote, when the caller supplied
     // Intel collateral. `Ok` only when the quote verified AND the evidence
