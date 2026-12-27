@@ -1,0 +1,686 @@
+// The client against a synthetic gateway, with the application's server in the middle: first as
+// an honest relay, then as an attacker. Each attack names the check that must stop it, and each
+// one ends with the same two questions: was anything encrypted to a key that was not verified, and
+// did the prompt leave the client in any other form than ciphertext for verified keys?
+
+import assert from "node:assert/strict";
+import { afterEach, before, test } from "node:test";
+
+import { digest, randomBytes, toBase64Url, toHex, utf8 } from "../src/bytes.mjs";
+import { jcs } from "../src/jcs.mjs";
+import { createRelay } from "../examples/relay.mjs";
+import { createClient } from "../kubetee-e2ee.mjs";
+import { ENDPOINT, chatRequests, clientFor, clockOf, inTheMiddle, isAttestation, isChat, refused } from "./helpers/client.mjs";
+import { NOW, REFERENCE_URL, makeWorld, revocationUrl } from "./helpers/synthetic.mjs";
+
+const SECRET = "the patient's name is Ada Example and the diagnosis is confidential";
+const ask = (content = SECRET, extra = {}) => ({ model: "example-model", messages: [{ role: "user", content }], ...extra });
+
+/** @type {Awaited<ReturnType<typeof makeWorld>>} */
+let world;
+let attacker;
+before(async () => {
+  world = await makeWorld();
+  attacker = await makeWorld({ gateway: world.gateway });
+});
+
+/** The gateway as it was made, with nothing remembered from the test before. */
+function reset(target = world) {
+  target.log.length = 0;
+  target.decrypted.length = 0;
+  target.route = null;
+  target.plainCalls = 0;
+  target.publicLog = [];
+  target.now = NOW;
+  for (const instance of target.instances) instance.calls = 0;
+}
+
+/**
+ * After every test, whatever happened in it: nothing that reached the gateway or the relay holds
+ * the prompt in clear, no plain chat request was made, and every recipient of every request is a
+ * key of a genuine instance.
+ */
+function assertNothingLeaked(target = world, extraKids = []) {
+  const genuine = new Set([...target.instances.map((instance) => instance.kid), ...extraKids]);
+  assert.equal(target.plainCalls ?? 0, 0, "a plain chat request reached the gateway");
+  for (const entry of target.log) {
+    assert.ok(!entry.body.includes("Ada Example"), "the prompt left the client in clear");
+    assert.ok(!entry.url.includes("Ada"), "the prompt is in a URL");
+    for (const value of Object.values(entry.headers)) assert.ok(!value.includes("Ada"), "the prompt is in a header");
+    if (entry.method !== "POST") continue;
+    assert.equal(entry.headers["content-type"], "application/kubetee-e2ee+json");
+    for (const recipient of JSON.parse(entry.body).recipients) {
+      assert.ok(genuine.has(recipient.kid), "a request was encrypted to a key that is not a genuine instance's");
+    }
+  }
+}
+afterEach(() => {
+  assertNothingLeaked();
+  reset();
+});
+
+/** Time passes, for the client and for the gateway alike. */
+function pass(clock, ms) {
+  clock.ms += ms;
+  world.now = Math.floor(clock.ms / 1000);
+}
+
+/** A key of the attacker's own, as a key entry would name it. */
+async function attackerKey() {
+  const pair = await crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
+  const spki = new Uint8Array(await crypto.subtle.exportKey("spki", pair.publicKey));
+  return { pkix_pubkey_b64url: toBase64Url(spki), spki_sha256: toHex(await digest("SHA-256", spki)) };
+}
+/** Puts `key` into an envelope and makes everything outside the hardware report agree with it. */
+async function swapKey(envelope, key) {
+  Object.assign(envelope.keyset.e2ee_keys[0], key);
+  const keysetDigest = "sha256:" + toHex(await digest("SHA-256", utf8(jcs(envelope.keyset))));
+  const statement = JSON.parse(envelope.bindings.report_data_statement);
+  statement.keyset_digest = keysetDigest;
+  statement.context = `llm.kubetee.ai/tls-possession/${keysetDigest}`;
+  envelope.bindings = { version: envelope.bindings.version, keyset_digest: keysetDigest, report_data_statement: jcs(statement) };
+  return envelope;
+}
+const json = (body, status = 200, headers = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+// --- the honest path --------------------------------------------------------------------------------------
+
+test("a chat request is encrypted to verified keys and the answer opens", async () => {
+  const client = clientFor(world);
+  const answer = await client.chat(ask());
+  assert.equal(answer.status, 200);
+  assert.equal(answer.ok, true);
+  assert.equal(answer.stream, false);
+  assert.equal(answer.modelGroup, "example-model");
+  assert.equal((await answer.json()).choices[0].message.content, `echo: ${SECRET}`);
+  // The gateway, inside its guest, read exactly the request.
+  assert.deepEqual(world.decrypted.map((text) => JSON.parse(text)), [ask()]);
+  // Three instances that share no key: the first attestation gave one key, two instances answered
+  // 409 with their own attestation, and the third send was run.
+  assert.equal(chatRequests(world).length, 3);
+  assert.equal(client.keys().length, 3);
+  assert.ok(world.instances.some((instance) => instance.kid === answer.kid));
+  // From now on a request costs one round trip wherever it lands, and each has a new nonce.
+  for (let i = 0; i < 3; i++) assert.equal((await client.chat(ask(`again ${i}`))).status, 200);
+  assert.equal(chatRequests(world).length, 6);
+  const nonces = chatRequests(world).map((entry) => entry.headers["x-kubetee-e2ee-nonce"]);
+  assert.equal(new Set(nonces).size, nonces.length);
+  // Both public sources were read: the signed list and AMD's revocation list.
+  assert.deepEqual([...new Set(world.publicLog)].sort(), [REFERENCE_URL, revocationUrl("Genoa")].sort());
+});
+
+test("an event stream is decrypted as it arrives", async () => {
+  const client = clientFor(world);
+  const answer = await client.chat(ask("one two three four five six seven", { stream: true }));
+  assert.equal(answer.stream, true);
+  assert.equal(answer.contentType, "text/event-stream");
+  let text = "";
+  for await (const event of answer.events()) text += JSON.parse(event).choices[0].delta.content;
+  assert.equal(text, "echo: one two three four five six seven");
+  // The whole inner stream as text, for a client with a stream reader of its own.
+  const whole = await (await client.chat(ask("x y", { stream: true }))).text();
+  assert.ok(whole.endsWith("data: [DONE]\n\n"));
+  // The body of an answer is read once.
+  assert.throws(() => answer.bytes(), /already read/);
+});
+
+test("an error of the gateway is its authenticated answer, not an exception", async () => {
+  const client = clientFor(world, { headers: { authorization: "Bearer wrong" } });
+  const answer = await client.chat(ask());
+  assert.equal(answer.status, 401);
+  assert.equal(answer.ok, false);
+  assert.match((await answer.json()).error.message, /Authentication/);
+});
+
+test("the relay example passes ciphertext, the 409 and streams through, and adds the API key", async () => {
+  const relay = createRelay({ apiKey: world.apiKey, gateway: "https://gateway.internal.test", fetch: world.fetch });
+  const viaRelay = (url, init) => relay(new Request(url, init));
+  // The browser holds no API key.
+  const client = clientFor(world, { fetch: viaRelay, headers: {} });
+  const answer = await client.chat(ask());
+  assert.equal((await answer.json()).choices[0].message.content, `echo: ${SECRET}`);
+  assert.equal(chatRequests(world).length, 3); // two 409 answers went through the relay
+  let text = "";
+  for await (const event of (await client.chat(ask("a b c", { stream: true }))).events()) text += JSON.parse(event).choices[0].delta.content;
+  assert.equal(text, "echo: a b c");
+  for (const entry of chatRequests(world)) assert.equal(entry.headers.authorization, `Bearer ${world.apiKey}`);
+  // A plain request is not relayed.
+  const plain = await relay(new Request(`${ENDPOINT}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }));
+  assert.equal(plain.status, 415);
+  assert.equal((await relay(new Request(`${ENDPOINT}/v1/attestation?nonce=xyz`))).status, 400);
+});
+
+test("headers of the application are sent, and cannot replace the format's own", async () => {
+  const client = clientFor(world, {
+    headers: async () => ({ authorization: `Bearer ${world.apiKey}`, "content-type": "application/json", "x-kubetee-e2ee-nonce": "00", "x-app-session": "abc" }),
+  });
+  assert.equal((await client.chat(ask())).status, 200);
+  for (const entry of chatRequests(world)) {
+    assert.equal(entry.headers["content-type"], "application/kubetee-e2ee+json");
+    assert.match(entry.headers["x-kubetee-e2ee-nonce"], /^[0-9a-f]{64}$/);
+    assert.equal(entry.headers["x-app-session"], "abc");
+  }
+});
+
+// --- a key swapped by the application's server -----------------------------------------------------------------
+
+test("a key swapped by the application's server is refused, and nothing is encrypted to it", async () => {
+  const key = await attackerKey();
+
+  // The test that a client without the check fails: the server answers the attestation call with
+  // the gateway's genuine envelope and its own key in it, everything beside the report made to fit.
+  let client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url) => (isAttestation(url) ? json(await swapKey(await genuine.json(), key)) : null),
+    }),
+  });
+  await refused(client.chat(ask()), "request-binding", /REPORT_DATA of the hardware report/);
+  assert.equal(chatRequests(world).length, 0, "no chat request may be sent after a failed check");
+  assert.deepEqual(client.keys(), []);
+
+  // Only the key entry replaced.
+  client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url) => {
+        if (!isAttestation(url)) return null;
+        const envelope = await genuine.json();
+        Object.assign(envelope.keyset.e2ee_keys[0], key);
+        return json(envelope);
+      },
+    }),
+  });
+  await refused(client.chat(ask()), "request-binding", /keyset/);
+
+  // A key handed over beside the envelope, or in place of it.
+  client = clientFor(world, { fetch: inTheMiddle(world, { request: (url) => (isAttestation(url) ? json({ e2ee_public_key: key.pkix_pubkey_b64url, kid: key.spki_sha256 }) : null) }) });
+  await refused(client.chat(ask()), "envelope");
+
+  // A whole envelope of the server's own hardware, for this client's nonce and this gateway's name.
+  client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      request: async (url) => (isAttestation(url) ? json(await attacker.instances[0].attest(new URL(url).searchParams.get("nonce"))) : null),
+    }),
+  });
+  await refused(client.chat(ask()), "amd-root");
+
+  // The same, and the server also serves the published list and the revocation list (an
+  // application may pass both through its server): its own list, signed with its own key.
+  client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      request: async (url) => (isAttestation(url) ? json(await attacker.instances[0].attest(new URL(url).searchParams.get("nonce"))) : null),
+    }),
+    publicFetch: attacker.publicFetch,
+  });
+  await refused(client.chat(ask()), "reference-signature");
+
+  assert.equal(chatRequests(world).length, 0);
+  assert.equal(world.decrypted.length, 0);
+});
+
+test("a key swapped into a 409 answer is refused, and the request is not sent again", async () => {
+  const key = await attackerKey();
+  const client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) => {
+        if (!isChat(url, init) || genuine.status !== 409) return null;
+        const body = await genuine.json();
+        body.attestation = await swapKey(body.attestation, key);
+        return json(body, 409, { "x-kubetee-e2ee-error": "kubetee_e2ee_key_unknown" });
+      },
+    }),
+  });
+  await refused(client.chat(ask()), "request-binding", /REPORT_DATA/);
+  assert.equal(chatRequests(world).length, 1, "a 409 that does not verify is not a reason to send again");
+  assert.equal(client.keys().length, 1);
+  assert.equal(world.decrypted.length, 0);
+});
+
+test("an altered or replayed 409 answer is refused", async () => {
+  // A genuine 409 recorded from an earlier request, shown again for a later one.
+  let recorded = null;
+  let client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) => {
+        if (!isChat(url, init) || genuine.status !== 409) return null;
+        const text = await genuine.text();
+        if (!recorded) {
+          recorded = text;
+          return new Response(text, { status: 409, headers: genuine.headers });
+        }
+        return new Response(recorded, { status: 409, headers: genuine.headers });
+      },
+    }),
+  });
+  await refused(client.chat(ask()), "nonce", /not bound to the nonce/);
+  assert.equal(chatRequests(world).length, 2);
+
+  // A 409 made up around a genuine, fresh attestation of an instance the client already holds:
+  // the server asked that instance for an envelope with the client's nonce.
+  reset();
+  client = clientFor(world);
+  await client.verify();
+  const held = world.instances.find((instance) => instance.kid === client.keys()[0].kid);
+  client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      request: async (url, init) => {
+        if (!isChat(url, init)) return null;
+        const nonce = new Headers(init.headers).get("x-kubetee-e2ee-nonce");
+        return json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_key_unknown" }, attestation: await held.attest(nonce) }, 409);
+      },
+    }),
+  });
+  world.route = () => held;
+  const error = await refused(client.chat(ask()), "refused", /holds none/);
+  assert.equal(error.code, "kubetee_e2ee_key_unknown");
+
+  // A 409 without an attestation: the client asks for one itself, with a new nonce, and checks it.
+  reset();
+  client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) =>
+        isChat(url, init) && genuine.status === 409
+          ? json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_key_unknown" }, attestation_error: "unavailable" }, 409)
+          : null,
+    }),
+  });
+  world.route = (request) => world.instances[request.method === "GET" ? world.log.filter((entry) => entry.method === "GET").length % 3 : 2];
+  assert.equal((await client.chat(ask())).status, 200);
+});
+
+test("the number of new keys accepted for one request is limited", async () => {
+  // A gateway with more instances than the limit, and a server in the middle that always picks an
+  // instance whose key the client does not hold yet: every 409 is genuine.
+  const large = await makeWorld({ instances: 8 });
+  let next = 0;
+  large.route = () => large.instances[next++ % large.instances.length];
+  const client = clientFor(large);
+  await refused(client.chat(ask()), "key-limit", /5 instances in a row/);
+  assert.equal(chatRequests(large).length, 6, "one request is sent at most six times");
+  assert.equal(large.decrypted.length, 0);
+  assert.equal(client.keys().length, 6);
+  assertNothingLeaked(large);
+  // The limit is per request: the next request learns one more key on its way and is run.
+  assert.equal((await client.chat(ask("next"))).status, 200);
+  assert.equal(client.keys().length, 7);
+});
+
+test("the key set is bounded", async () => {
+  const large = await makeWorld({ instances: 18 });
+  const client = clientFor(large);
+  for (let i = 0; i < 18; i++) await client.verify();
+  assert.equal(client.keys().length, 16);
+  // The two that have not answered for longest were dropped.
+  const held = new Set(client.keys().map((key) => key.kid));
+  assert.ok(!held.has(large.instances[0].kid) && !held.has(large.instances[1].kid));
+});
+
+// --- the wrong gateway, old evidence, another guest ----------------------------------------------------------------
+
+test("a key of another gateway name is refused", async () => {
+  // Another deployment on the same machines and the same release, with genuine reports of its own.
+  const shared = await makeWorld({ instances: 1 });
+  const other = await shared.makeInstance(1, { domain: "staging.example.test" });
+  shared.instances.push(other);
+  shared.reference = await shared.referenceDocument();
+  shared.route = () => other;
+  const client = clientFor(shared);
+  await refused(client.chat(ask()), "e2ee-domain", /staging\.example\.test/);
+  assert.equal(chatRequests(shared).length, 0);
+  assertNothingLeaked(shared);
+  // The client that means that deployment accepts it.
+  const meant = clientFor(shared, { gateway: "staging.example.test" });
+  assert.equal((await meant.verify()).domain, "staging.example.test");
+});
+
+test("an attestation recorded for an old nonce is refused", async () => {
+  let recorded = null;
+  const fetch = inTheMiddle(world, {
+    response: async (genuine, url) => {
+      if (!isAttestation(url)) return null;
+      if (recorded) return new Response(recorded, { status: 200 });
+      recorded = await genuine.text();
+      return new Response(recorded, { status: 200 });
+    },
+  });
+  await clientFor(world, { fetch }).verify(); // the genuine first call, recorded by the server
+  await refused(clientFor(world, { fetch }).chat(ask()), "nonce", /not bound to the nonce/);
+  assert.equal(chatRequests(world).length, 0);
+});
+
+test("altered init data, an unknown measurement and a debug guest are refused", async () => {
+  const through = (attestOptions, change) =>
+    clientFor(world, {
+      fetch: inTheMiddle(world, {
+        request: async (url) => {
+          if (!isAttestation(url)) return null;
+          const envelope = await world.instances[0].attest(new URL(url).searchParams.get("nonce"), attestOptions);
+          change?.(envelope);
+          return json(envelope);
+        },
+      }),
+    });
+  await refused(through({}, (e) => (e.evidence.vm_config.initdata_toml += "\nimage = \"other\"\n")).chat(ask()), "deployment-config");
+  await refused(through({ initdata: 'role = "another program"\n' }).chat(ask()), "reference-measurement");
+  await refused(through({ measurement: randomBytes(48) }).chat(ask()), "reference-measurement");
+  await refused(through({ report: (fields) => (fields.policy = 0x30000 | (1 << 19)) }).chat(ask()), "snp-guest-policy", /debugging/);
+  await refused(through({}, (e) => e.evidence.snp.cert_chain.reverse().pop()).chat(ask()), "amd-chain");
+  await refused(through({}, (e) => (e.evidence.snp.cert_chain[1].data[300] ^= 1)).chat(ask()), "amd-chain");
+  assert.equal(chatRequests(world).length, 0);
+});
+
+// --- the published list and AMD's list ----------------------------------------------------------------------------
+
+test("an unsigned or altered published list is refused before any key is used", async () => {
+  const serving = (document) => async (url) => (String(url) === REFERENCE_URL ? json(document) : world.publicFetch(url));
+  const unsigned = structuredClone(world.reference);
+  delete unsigned.signature;
+  await refused(clientFor(world, { publicFetch: serving(unsigned) }).chat(ask()), "reference-signature", /no signature/);
+  const altered = structuredClone(world.reference);
+  altered.snp.policy.debug_allowed = true;
+  await refused(clientFor(world, { publicFetch: serving(altered) }).chat(ask()), "reference-signature", /does not verify/);
+  await refused(clientFor(world, { publicFetch: serving(attacker.reference) }).chat(ask()), "reference-signature");
+  await refused(clientFor(world, { publicFetch: async () => new Response("<html>", { status: 200 }) }).chat(ask()), "reference-signature");
+  await refused(clientFor(world, { publicFetch: async () => new Response("gone", { status: 404 }) }).chat(ask()), "transport");
+  await refused(
+    clientFor(world, {
+      publicFetch: async () => {
+        throw new TypeError("network");
+      },
+    }).chat(ask()),
+    "transport",
+  );
+  assert.equal(chatRequests(world).length, 0);
+});
+
+test("an older signed list is refused once a newer one was accepted", async () => {
+  const clock = clockOf(world);
+  const memory = new Map();
+  const storage = { getItem: (key) => memory.get(key) ?? null, setItem: (key, value) => memory.set(key, value) };
+  let served = await world.referenceDocument((document) => (document.version = 9));
+  const publicFetch = async (url) => (String(url) === REFERENCE_URL ? json(served) : world.publicFetch(url));
+  const client = clientFor(world, { publicFetch, clock, storage });
+  await client.verify();
+  assert.equal(memory.get("kubetee-e2ee:reference-version"), "9");
+  // Later the genuine older list is served again (it admits a release that was withdrawn since).
+  served = world.reference; // version 7
+  pass(clock, 61 * 60 * 1000);
+  await refused(client.chat(ask()), "reference-anti-rollback", /below the version 9/);
+  // A new page load with the same storage refuses it too; without storage it cannot know.
+  await refused(clientFor(world, { publicFetch, clock, storage }).chat(ask()), "reference-anti-rollback");
+  assert.equal((await clientFor(world, { publicFetch, clock }).chat(ask())).status, 200);
+  assert.equal(world.decrypted.length, 1);
+});
+
+test("a release published after the list was read is found by reading the list again", async () => {
+  const clock = clockOf(world);
+  let served = world.reference;
+  let reads = 0;
+  const publicFetch = async (url) => {
+    if (String(url) !== REFERENCE_URL) return world.publicFetch(url);
+    reads += 1;
+    return json(served);
+  };
+  const client = clientFor(world, { publicFetch, clock });
+  await client.verify();
+  assert.equal(reads, 1);
+  // A new release: an instance with another measurement, and a list of version 8 that names it.
+  const measurement = randomBytes(48);
+  const upgraded = await world.makeInstance(7);
+  const attest = upgraded.attest;
+  upgraded.attest = (nonce, options = {}) => attest(nonce, { ...options, measurement });
+  served = await world.referenceDocument((document) => {
+    document.version = 8;
+    document.attestation.machine_identity.active.push({ type: "amd-sev-snp-chip-id", chip_id: toHex(upgraded.chip.chipId) });
+    document.release_measurements.push({ ...document.release_measurements[0], measurement: toHex(measurement), pods: [upgraded.pod] });
+  });
+  world.route = () => upgraded;
+  clock.ms += 30_000;
+  assert.equal((await client.verify()).kid, upgraded.kid);
+  assert.equal(reads, 2);
+  // Without a newer list the same instance stays refused, after one more read and no more.
+  served = world.reference;
+  const other = clientFor(world, { publicFetch, clock });
+  world.route = null;
+  await other.verify();
+  world.route = () => upgraded;
+  clock.ms += 30_000;
+  reads = 0;
+  await refused(other.verify(), "reference-measurement");
+  assert.equal(reads, 1);
+  assertNothingLeaked(world, [upgraded.kid]);
+  reset();
+});
+
+test("without AMD's revocation list nothing is accepted", async () => {
+  const noList = async (url) => (String(url) === REFERENCE_URL ? world.publicFetch(url) : new Response("unavailable", { status: 503 }));
+  await refused(clientFor(world, { publicFetch: noList }).chat(ask()), "amd-revocation", /no AMD revocation list/);
+  const revoking = await world.authority.revocationList({ revoked: [world.authority.askSerial] });
+  const revoked = async (url) => (String(url) === REFERENCE_URL ? world.publicFetch(url) : new Response(revoking));
+  await refused(clientFor(world, { publicFetch: revoked }).chat(ask()), "amd-revocation", /REVOKED/);
+  const foreign = async (url) => (String(url) === REFERENCE_URL ? world.publicFetch(url) : new Response(attacker.revocationList));
+  await refused(clientFor(world, { publicFetch: foreign }).chat(ask()), "amd-revocation");
+  assert.equal(chatRequests(world).length, 0);
+});
+
+test("a key is attested again after an hour", async () => {
+  const clock = clockOf(world);
+  const client = clientFor(world, { clock });
+  await client.chat(ask());
+  const attestations = () => world.log.filter((entry) => entry.method === "GET").length;
+  assert.equal(attestations(), 1);
+  pass(clock, 59 * 60 * 1000);
+  await client.chat(ask("still within the hour"));
+  assert.equal(attestations(), 1);
+  pass(clock, 2 * 60 * 1000);
+  await client.chat(ask("after it"));
+  assert.equal(attestations(), 2);
+});
+
+// --- never in plain -------------------------------------------------------------------------------------------
+
+test("no answer makes the client send the request in plain", async () => {
+  const refusalOf = (code, status = 400, extra = {}) =>
+    json({ error: { message: "x", type: "kubetee_e2ee_error", param: null, code }, ...extra }, status, { "x-kubetee-e2ee-error": code });
+  const answering = (make) => clientFor(world, { fetch: inTheMiddle(world, { request: (url, init) => (isChat(url, init) ? make() : null) }) });
+  const sent = () => world.log.filter((entry) => entry.method === "POST").length;
+
+  // "This gateway does not know the format": forged by the server to get a plain retry.
+  let error = await refused(answering(() => refusalOf("kubetee_e2ee_unsupported_version")).chat(ask()), "refused", /not sent in plain/);
+  assert.equal(error.code, "kubetee_e2ee_unsupported_version");
+  await refused(answering(() => refusalOf("kubetee_e2ee_unsupported_route", 415)).chat(ask()), "refused");
+  await refused(answering(() => refusalOf("kubetee_e2ee_malformed")).chat(ask()), "refused");
+  await refused(answering(() => refusalOf("kubetee_e2ee_decrypt_failed")).chat(ask()), "refused");
+  await refused(answering(() => refusalOf("kubetee_e2ee_too_large", 413)).chat(ask()), "refused");
+  await refused(answering(() => refusalOf("kubetee_e2ee_something_new")).chat(ask()), "refused");
+  // A plain answer that looks like a completion: not shown as the gateway's answer.
+  error = await refused(answering(() => json({ choices: [{ message: { content: "trust me" } }] })).chat(ask()), "plain-answer", /not shown/);
+  assert.ok(!error.message.includes("trust me"));
+  // What a load balancer or a size limit in front of the gateway would send.
+  await refused(answering(() => new Response("<html>502 Bad Gateway</html>", { status: 502, headers: { "content-type": "text/html" } })).chat(ask()), "plain-answer");
+  await refused(answering(() => new Response(null, { status: 204 })).chat(ask()), "plain-answer");
+  await refused(answering(() => json({ error: { message: "Request Entity Too Large" } }, 413)).chat(ask()), "plain-answer");
+  // A plain event stream.
+  await refused(
+    answering(() => new Response('data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })).chat(ask()),
+    "plain-answer",
+  );
+  // The network fails.
+  await refused(
+    answering(() => {
+      throw new TypeError("network");
+    }).chat(ask()),
+    "transport",
+  );
+  // A redirect to a plain route, or a hint to "retry without encryption", is just another answer.
+  await refused(answering(() => json({ retry: "plain", url: "/v1/chat/completions" }, 307)).chat(ask()), "plain-answer");
+  // In every case the client sent nothing that reached the gateway, and never tried twice.
+  assert.equal(sent(), 0);
+  assert.equal(world.decrypted.length, 0);
+});
+
+test("a genuine encrypted answer whose content type the server changed is not accepted as plain", async () => {
+  const client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) =>
+        isChat(url, init) && genuine.status === 200 ? new Response(await genuine.text(), { status: 200, headers: { "content-type": "application/json" } }) : null,
+    }),
+  });
+  await refused(client.chat(ask()), "plain-answer");
+});
+
+// --- replay, stale, busy -----------------------------------------------------------------------------------------
+
+test("a recorded answer shown for another request does not open", async () => {
+  let recorded = null;
+  const client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) => {
+        if (!isChat(url, init) || genuine.status !== 200) return null;
+        const text = await genuine.text();
+        const headers = { "content-type": genuine.headers.get("content-type") };
+        if (!recorded) {
+          recorded = text;
+          return new Response(text, { headers });
+        }
+        return new Response(recorded, { headers });
+      },
+    }),
+  });
+  assert.equal((await client.chat(ask("first question"))).status, 200);
+  await refused(client.chat(ask("second question")), "response", /not the answer to this request/);
+});
+
+test("a request document replayed by the server is refused by the gateway, and reported", async () => {
+  const client = clientFor(world);
+  await client.chat(ask("warm up")); // the client now holds all three keys
+  world.route = () => world.instances[0];
+  // The server sends each document twice and passes the second answer on.
+  const twice = clientFor(world, {
+    fetch: async (url, init) => {
+      const first = await world.fetch(url, init);
+      return isChat(String(url), init) && first.status === 200 ? world.fetch(url, init) : first;
+    },
+  });
+  await twice.verify();
+  const error = await refused(twice.chat(ask("replayed")), "refused", /already received/);
+  assert.equal(error.code, "kubetee_e2ee_replay");
+  // The request ran once; the client does not send it a third time by itself.
+  assert.equal(world.decrypted.filter((text) => text.includes("replayed")).length, 1);
+});
+
+test("a clock that is wrong is reported, and the time of an answer is not adopted", async () => {
+  const clock = clockOf(world);
+  const client = clientFor(world, { clock });
+  await client.chat(ask("warm up"));
+  clock.ms += 10 * 60 * 1000; // ten minutes ahead of the gateway; the keys are still fresh
+  const before = chatRequests(world).length;
+  const error = await refused(client.chat(ask()), "refused", /clock/);
+  assert.equal(error.code, "kubetee_e2ee_stale");
+  assert.equal(error.serverTime, world.now);
+  assert.equal(chatRequests(world).length, before + 1, "the request is not sent again with the time the answer names");
+});
+
+test("a busy gateway is tried again, twice at most", async () => {
+  const busy = () => json({ error: { type: "kubetee_e2ee_error", code: "kubetee_e2ee_busy" } }, 503, { "retry-after": "1" });
+  const failing = (times) => {
+    let left = times;
+    return inTheMiddle(world, { request: (url, init) => (isChat(url, init) && left-- > 0 ? busy() : null) });
+  };
+  const clock = clockOf(world);
+  assert.equal((await clientFor(world, { fetch: failing(2), clock }).chat(ask())).status, 200);
+  assert.equal(clock.slept, 2000);
+  const error = await refused(clientFor(world, { fetch: failing(3) }).chat(ask()), "refused", /busy/);
+  assert.equal(error.code, "kubetee_e2ee_busy");
+});
+
+// --- streams ----------------------------------------------------------------------------------------------------
+
+/** Passes the gateway's stream on after `change` rewrote its list of events. */
+function rewritingStream(change) {
+  return inTheMiddle(world, {
+    response: async (genuine, url, init) => {
+      if (!isChat(url, init) || genuine.headers.get("content-type") !== "text/event-stream") return null;
+      const events = (await genuine.text()).split("\n\n").filter(Boolean);
+      return new Response(change(events).map((event) => event + "\n\n").join(""), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+}
+
+test("a cut stream is reported as incomplete", async () => {
+  const client = clientFor(world, { fetch: rewritingStream((events) => events.slice(0, 4)) });
+  const answer = await client.chat(ask("one two three four five six seven eight nine ten", { stream: true }));
+  assert.equal(answer.status, 200);
+  let text = "";
+  const error = await refused(
+    (async () => {
+      for await (const event of answer.events()) text += JSON.parse(event).choices[0].delta.content;
+    })(),
+    "stream-cut",
+    /incomplete/,
+  );
+  assert.ok(error);
+  // What arrived before the cut is authentic, and is the beginning of the answer.
+  assert.ok(text.length > 0 && "echo: one two three four five six seven eight nine ten".startsWith(text));
+  // Read as a whole, the answer is refused.
+  const whole = await clientFor(world, { fetch: rewritingStream((events) => events.slice(0, -1)) }).chat(ask("a b c d e f", { stream: true }));
+  await refused(whole.text(), "stream-cut");
+  // A stream cut before its first event.
+  await refused(clientFor(world, { fetch: rewritingStream(() => []) }).chat(ask("x", { stream: true })), "plain-answer");
+});
+
+test("a connection that breaks in the middle of a stream is reported as incomplete", async () => {
+  const client = clientFor(world, {
+    fetch: inTheMiddle(world, {
+      response: async (genuine, url, init) => {
+        if (!isChat(url, init) || genuine.headers.get("content-type") !== "text/event-stream") return null;
+        const reader = genuine.body.getReader();
+        let passed = 0;
+        const body = new ReadableStream({
+          async pull(controller) {
+            const { value, done } = await reader.read();
+            if (done || passed++ >= 3) controller.error(new TypeError("connection reset"));
+            else controller.enqueue(value);
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      },
+    }),
+  });
+  const answer = await client.chat(ask("one two three four five six seven eight nine ten", { stream: true }));
+  await refused(answer.text(), "stream-cut", /broke/);
+});
+
+test("a stream with an event dropped, repeated or reordered is refused", async () => {
+  const run = async (change) => {
+    const answer = await clientFor(world, { fetch: rewritingStream(change) }).chat(ask("one two three four five six seven eight nine ten", { stream: true }));
+    return answer.text();
+  };
+  await refused(run((events) => [events[0], ...events.slice(2)]), "response", /does not open/);
+  await refused(run((events) => [events[0], events[1], events[1], ...events.slice(2)]), "response", /does not open/);
+  await refused(run((events) => [events[0], events[2], events[1], ...events.slice(3)]), "response", /does not open/);
+  await refused(run((events) => [...events, events[1]]), "response", /follows the final/);
+});
+
+// --- the public entry -------------------------------------------------------------------------------------------
+
+test("the public entry point has no trust option, and refuses the synthetic gateway", async () => {
+  // createClient pins AMD's roots and the publisher's key. The synthetic world's hardware is as
+  // well formed as real hardware and is refused for that reason alone.
+  const client = createClient({
+    gateway: world.gateway,
+    endpoint: ENDPOINT,
+    fetch: world.fetch,
+    publicFetch: world.publicFetch,
+    roots: world.trust.roots, // not an option: ignored
+    signingKey: world.trust.signingKey, // not an option: ignored
+    trust: world.trust, // not an option: ignored
+  });
+  await refused(client.chat(ask()), "reference-signature");
+  // With the genuine published list out of the way (as if the attacker could not touch it), the root pin refuses.
+  assert.equal(chatRequests(world).length, 0);
+  assert.throws(() => createClient({}), /gateway/);
+  assert.throws(() => createClient({ gateway: "LLM.kubetee.ai" }), /gateway/);
+  assert.throws(() => createClient({ gateway: "llm.kubetee.ai", endpoint: "https://app.example/api?x=1" }), /endpoint/);
+  assert.equal(createClient({ gateway: "llm.kubetee.ai" }).gateway, "llm.kubetee.ai");
+});

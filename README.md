@@ -15,6 +15,9 @@ two commands, for the two things a client can check:
 Each command prints its own verdict, and neither covers the other: a full check
 of a request runs both.
 
+For web applications, [`js/`](js/README.md) holds a browser library that runs
+the gateway check in the page and then encrypts chat requests to the gateway.
+
 ## What it proves
 
 | # | Check | Evidence it reads | Trust root |
