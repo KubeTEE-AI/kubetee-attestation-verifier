@@ -20,6 +20,9 @@ backend:
 Each command prints its own verdict, and none covers another: a full check of a
 request runs `verify` and `verify-backend`.
 
+For web applications, [`js/`](js/README.md) holds a browser library that runs
+the gateway check in the page and then encrypts chat requests to the gateway.
+
 ## What it proves
 
 | # | Check | Evidence it reads | Trust root |

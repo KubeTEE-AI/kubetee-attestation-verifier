@@ -1,0 +1,53 @@
+# CI for the browser library in js/: its tests under Node, and the same code in
+# headless Chrome.
+#
+# Like ci.yml: the one action is checkout, pinned to a full commit SHA, with
+# `contents: read` only. Node and Chrome are the runner's own; nothing is
+# installed and the library has no dependency, so there is no lock file to keep.
+name: JS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "js/**"
+      - "tests/fixtures/**"
+      - ".github/workflows/js.yml"
+  pull_request:
+    paths:
+      - "js/**"
+      - "tests/fixtures/**"
+      - ".github/workflows/js.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Versions
+        run: |
+          node --version
+          google-chrome --version
+
+      - name: No dependency, no install step
+        run: |
+          test ! -e js/package.json
+          test ! -e js/node_modules
+          if grep -rnE "from \"[^./]|import\(\"[^./]|require\(" js/kubetee-e2ee.mjs js/src js/examples; then
+            echo "the library imports something that is not one of its own files"
+            exit 1
+          fi
+
+      - name: Tests (Node, offline)
+        working-directory: js
+        # A test that hangs fails after two minutes; the whole suite takes well under one.
+        run: node --test --test-timeout=120000 test/*.test.mjs
+
+      - name: Tests (headless Chrome, offline)
+        run: node js/test/browser/run.mjs
