@@ -66,6 +66,9 @@ function requireVcek(report) {
   fail("amd-signing-key", `SIGNING_KEY ${key} is reserved`);
 }
 
+/** `code` of the "amd-revocation" refusal for a list that is past its next update, and for nothing else. */
+export const STALE_LIST = "stale_list";
+
 /** `code` of the "amd-chain" refusal for an envelope that carries no certificates at all. */
 export const NO_CERTIFICATES = "no_certificates";
 
@@ -292,11 +295,12 @@ export async function verifyHardwareReport(reportNode, chainNode, { now, roots =
  *
  * @param {Uint8Array | undefined} der  the list, DER
  * @param {Pick<VerifiedReport, "product" | "ark" | "arkKey" | "arkSerial" | "intermediateSerial">} verified
- * @param {{now: number}} options
+ * @param {{now: number, minThisUpdate?: number}} options  `minThisUpdate`: the `thisUpdate` of the
+ *   newest list accepted before; an older list is refused
  * @returns {Promise<{thisUpdate: number, nextUpdate: number}>}
  */
-export async function checkRevocation(der, verified, { now }) {
-  const no = (message, cause) => fail("amd-revocation", message, cause === undefined ? undefined : { cause });
+export async function checkRevocation(der, verified, { now, minThisUpdate }) {
+  const no = (message, cause, code) => fail("amd-revocation", message, { cause, code });
   if (!(der instanceof Uint8Array)) no("no AMD revocation list (there is no unchecked pass)");
   let list;
   try {
@@ -316,7 +320,11 @@ export async function checkRevocation(der, verified, { now }) {
   // Only an authenticated list is read further.
   if (list.thisUpdate > now) no(`the list is not yet valid: thisUpdate ${iso(list.thisUpdate)} is after ${iso(now)}`);
   if (list.nextUpdate === null) no("the list has no nextUpdate");
-  if (now >= list.nextUpdate) no(`the list is stale: nextUpdate ${iso(list.nextUpdate)} is not after ${iso(now)}`);
+  if (now >= list.nextUpdate) no(`the list is stale: nextUpdate ${iso(list.nextUpdate)} is not after ${iso(now)}`, undefined, STALE_LIST);
+  // A list from before one that was accepted earlier would hide what AMD revoked since.
+  if (minThisUpdate !== undefined && list.thisUpdate < minThisUpdate) {
+    no(`the list (thisUpdate ${iso(list.thisUpdate)}) is older than one this client accepted before (${iso(minThisUpdate)}): refusing an older list`);
+  }
   const critical = [...list.extensions, ...list.revoked.flatMap((entry) => entry.extensions)].find((e) => e.critical);
   if (critical) no(`the list carries an unsupported critical extension ${critical.id}`);
   for (const [name, serial] of /** @type {const} */ ([

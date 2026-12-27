@@ -5,7 +5,7 @@
 // sends chat requests encrypted to them. It never sends a request in plain, whatever answer it gets.
 
 import { AMD_ROOTS } from "./amd-roots.mjs";
-import { NO_CERTIFICATES } from "./amd.mjs";
+import { NO_CERTIFICATES, STALE_LIST } from "./amd.mjs";
 import { verifyAttestation } from "./attestation.mjs";
 import { concat, fromUtf8, randomBytes, toHex, utf8 } from "./bytes.mjs";
 import { KubeTeeE2eeError, fail } from "./errors.mjs";
@@ -31,6 +31,7 @@ const OWN_HEADERS = ["content-type", "x-kubetee-e2ee-nonce"];
 /** An envelope without AMD's certificates (an instance in its first minutes) is asked for again this often. */
 const NO_CERTIFICATES_RETRIES = 2;
 const STORAGE_KEY = "kubetee-e2ee:reference-version";
+const REVOCATION_STORAGE_KEY = "kubetee-e2ee:amd-revocation-list-time:";
 
 /**
  * What the checks are anchored in. The public entry point fixes all of it; only this module's
@@ -168,6 +169,29 @@ export function createClientWithTrust(options, trust) {
   }
   /** @type {Map<string, {der: Uint8Array, fetchedAt: number}>} */
   const revocationLists = new Map();
+  /**
+   * Per product, the `thisUpdate` of the newest revocation list this client accepted. A list from
+   * before it is refused: it would hide what AMD revoked since. Kept in `storage` when there is one.
+   * @type {Map<string, number>}
+   */
+  const revocationFloors = new Map();
+  for (const { product } of trust.roots) {
+    try {
+      const stored = storage?.getItem(REVOCATION_STORAGE_KEY + product);
+      if (typeof stored === "string" && /^(0|[1-9][0-9]{0,11})$/.test(stored)) revocationFloors.set(product, Number(stored));
+    } catch {
+      // Storage that cannot be read gives no floor; the list is still signature-checked.
+    }
+  }
+  function raiseRevocationFloor(product, thisUpdate) {
+    if (!(thisUpdate > (revocationFloors.get(product) ?? -1))) return;
+    revocationFloors.set(product, thisUpdate);
+    try {
+      storage?.setItem(REVOCATION_STORAGE_KEY + product, String(thisUpdate));
+    } catch {
+      // The floor then holds for this page load only.
+    }
+  }
 
   /** @param {string} url @param {string} what @param {RequestInit} [init] */
   async function publicGet(url, what, init) {
@@ -236,9 +260,11 @@ export function createClientWithTrust(options, trust) {
       try {
         return await runOnce(held);
       } catch (error) {
-        // A held revocation list that no longer passes (it ran past its next update): drop it and
-        // read AMD's list again, once. A list that was just read is not read twice.
-        const product = error instanceof KubeTeeE2eeError && error.check === "amd-revocation" ? usedHeldList : null;
+        // A held revocation list that ran past its next update, and nothing else: drop it and
+        // read AMD's list again, once. A list that says REVOKED is final, and so is every other
+        // refusal: asking again would let whoever serves the list answer with an older one.
+        const stale = error instanceof KubeTeeE2eeError && error.check === "amd-revocation" && error.code === STALE_LIST;
+        const product = stale ? usedHeldList : null;
         if (!product) throw error;
         revocationLists.delete(product);
         return runOnce(held);
@@ -256,6 +282,7 @@ export function createClientWithTrust(options, trust) {
         now: trust.now() / 1000,
         reference: held.document,
         minReferenceVersion: referenceFloor,
+        minRevocationListTime: (product) => revocationFloors.get(product),
         signingKey: trust.signingKey,
         roots: trust.roots,
         revocationList: async (product) => {
@@ -271,6 +298,7 @@ export function createClientWithTrust(options, trust) {
           revocationLists.set(product, { der, fetchedAt: trust.now() });
         }
       }
+      raiseRevocationFloor(key.product, key.revocationListTime);
       return key;
     };
     let held = await loadReference(false, signal);

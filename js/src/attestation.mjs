@@ -43,6 +43,7 @@ const framed = (bytes) => concat(bigEndian(bytes.length, 8), bytes);
  * @property {string | null} imageRef     the release the published list names for this measurement
  * @property {"pinned" | "unpinned"} machineIdentity  whether the published list names the machines
  * @property {number} referenceVersion    version of the published list that admitted the report
+ * @property {number} revocationListTime  `thisUpdate` of AMD's revocation list that was checked, seconds since 1970
  *
  * @typedef {object} VerifyOptions
  * @property {string} nonce               the 64 hex characters this client made for this call
@@ -51,6 +52,8 @@ const framed = (bytes) => concat(bigEndian(bytes.length, 8), bytes);
  * @property {unknown} reference          the published list, parsed (it is authenticated here)
  * @property {(product: string) => Promise<Uint8Array | undefined>} revocationList  AMD's list for the product, DER
  * @property {number} [minReferenceVersion]  the highest version of the published list accepted before
+ * @property {(product: string) => number | undefined} [minRevocationListTime]  `thisUpdate` of the newest
+ *   revocation list accepted before for the product; an older list is refused
  * @property {string} [signingKey]        trust root of the published list; the pinned key when absent
  * @property {ReadonlyArray<{product: string, der: Uint8Array}>} [roots]  AMD roots; the pinned ones when absent
  */
@@ -228,7 +231,7 @@ async function readKeyEntry(keyset, gateway) {
  * @throws {KubeTeeE2eeError} naming the check that failed
  */
 export async function verifyAttestation(envelope, options) {
-  const { nonce, gateway, now, reference, revocationList, minReferenceVersion } = options;
+  const { nonce, gateway, now, reference, revocationList, minReferenceVersion, minRevocationListTime } = options;
   if (typeof gateway !== "string" || gateway === "") throw new TypeError("the gateway name is required");
   if (!Number.isFinite(now)) throw new TypeError("the verification time is required");
   if (!isObject(envelope)) fail("envelope", "the answer is not an attestation envelope");
@@ -259,7 +262,10 @@ export async function verifyAttestation(envelope, options) {
     if (!equal(bytes, report.reportData)) fail("request-binding", "evidence.quote_report_data is not the report's REPORT_DATA");
   }
 
-  await checkRevocation(await revocationList(verified.product), verified, { now });
+  const revocation = await checkRevocation(await revocationList(verified.product), verified, {
+    now,
+    minThisUpdate: minRevocationListTime?.(verified.product),
+  });
 
   await authenticateReference(reference, {
     signingKey: options.signingKey ?? REFERENCE_SIGNING_KEY,
@@ -282,6 +288,7 @@ export async function verifyAttestation(envelope, options) {
     imageRef: admitted.imageRef,
     machineIdentity: admitted.machineIdentity,
     referenceVersion: admitted.referenceVersion,
+    revocationListTime: revocation.thisUpdate,
   };
 }
 

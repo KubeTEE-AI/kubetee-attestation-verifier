@@ -17,7 +17,7 @@ which sits between the browser and the gateway, relays ciphertext only.
   plain.
 
 Plain ES modules with JSDoc types, WebCrypto only, no dependency, no build step.
-About 3,000 lines in 12 files: 144 KB as source, 42 KB compressed (29 KB
+About 3,000 lines in 12 files: 147 KB as source, 43 KB compressed (29 KB
 without the comments).
 
 **What this is not.** It is client-to-gateway encryption. The gateway decrypts
@@ -90,7 +90,7 @@ Options of `createClient`:
 | `headers` | Extra request headers, anything `new Headers()` takes or a function that returns it (your session; or `Authorization` when the page calls the gateway directly with the user's own key). They travel in clear. `Content-Type` and `X-KubeTEE-E2EE-Nonce` are the library's own, in any spelling. |
 | `fetch` | Used for the calls to `endpoint`. |
 | `publicFetch` | Used for the two public sources: `https://kubetee.ai/.well-known/tee-measurements.json` and AMD's revocation list at `https://kdsintf.amd.com/vcek/v1/<product>/crl`. Browsers may read both directly. Both are signed, so they may also go through your server: a server that withholds them stops the client, and the most it can do otherwise is serve an older copy that is still valid. |
-| `storage` | For example `localStorage`: keeps the highest accepted version of the reference values between visits. |
+| `storage` | For example `localStorage`: keeps, between visits, the highest accepted version of the reference values and the time of the newest AMD revocation list accepted. |
 
 There is no option that changes the AMD roots or the key that signs the
 reference values.
@@ -155,7 +155,7 @@ names are the values of `error.check`.
 | `amd-chain` | ARK, ASK and VCEK, exactly one each; `SEV-<product>` and `SEV-VCEK`; each within its validity; RSA-PSS SHA-384 signatures ARK→ARK, ARK→ASK, ASK→VCEK; the report's processor is the root's. An envelope without the certificates fails here (`error.code === "no_certificates"`); a gateway instance can lack them in its first minutes, so the client asks again twice, with a new nonce each time, and never goes on without them. |
 | `vcek-binding` | The VCEK names this chip (`hwID`) and this reported firmware (`blSPL`, `teeSPL`, `snpSPL`, `ucodeSPL`). |
 | `report-signature` | ECDSA P-384 over the report's signed bytes, rebuilt from the served fields, under the key read from the `SubjectPublicKeyInfo` of the VCEK that passed the chain check. |
-| `amd-revocation` | AMD's revocation list for the product: signed by the pinned root, current, and not listing the root or the ASK. No list, no pass. |
+| `amd-revocation` | AMD's revocation list for the product: signed by the pinned root, current, not older than a list this client accepted before, and not listing the root or the ASK. No list, no pass. A revocation is final: the client does not ask for another list. |
 | `reference-signature` | The published list is signed (Ed25519, RFC 8785) by the publisher key fixed in [`src/reference.mjs`](src/reference.mjs). |
 | `reference-anti-rollback` | The list is `kubetee.tee-measurements/2`, `active`, not dated in the future, and not older than a version this client accepted before. |
 | `reference-measurement` | The launch measurement and `HOST_DATA` of the report are exactly one entry of the signed `release_measurements` list (the whole list must be well formed), with the published report version. |
@@ -198,8 +198,13 @@ Stated here so that nobody assumes it:
 3. **The Trustee appraisal token** (`appraisal.ear_token`) is not verified:
    there is no published, pinned policy for its issuer that a page could hold.
    The token is ignored, present or not.
-4. **Rollback of the reference values between visits**, unless `storage` is
-   given. Within one page load an older signed list is refused.
+4. **Rollback of the reference values and of AMD's revocation list between
+   visits**, unless `storage` is given. Within one page load an older signed
+   list of either kind is refused. On a first visit, nothing can tell a
+   revocation list that AMD has since replaced from the newest one, as long as
+   the older one is within its own validity (AMD's lists run about six weeks):
+   a server that passes the public sources through itself can use that window.
+   Let the browser read both sources directly (the default) to close it.
 5. **The time.** Validity periods are checked against the device's clock.
 6. **The backend that serves the model** (the Intel TDX evidence checked by
    `verify-backend`) is out of scope: this library verifies the gateway.

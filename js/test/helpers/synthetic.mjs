@@ -74,19 +74,26 @@ async function certificate({ serial, subject, issuer, issuerKey, spki, extension
 }
 
 /** A certificate authority shaped like AMD's for one processor generation. */
-export async function makeAuthority({ product = "Genoa", now = NOW, intermediateValidity } = {}) {
-  const ark = await rsaKey();
+/**
+ * `rootOf`: another authority whose root this one shares, with an intermediate of its own serial
+ * (`intermediateSerial`). AMD re-issues an intermediate under the same root in this way; the
+ * default revocation list revokes serial 020001, an earlier intermediate.
+ */
+export async function makeAuthority({ product = "Genoa", now = NOW, intermediateValidity, rootOf, intermediateSerial } = {}) {
+  const ark = rootOf?.rootKey ?? (await rsaKey());
   const ask = await rsaKey();
   const validity = { notBefore: now - YEAR, notAfter: now + 10 * YEAR };
-  const arkDer = await certificate({
-    serial: Uint8Array.of(0x02, 0x00, 0x00),
-    subject: `ARK-${product}`,
-    issuer: `ARK-${product}`,
-    issuerKey: ark.privateKey,
-    spki: await spkiOf(ark.publicKey),
-    ...validity,
-  });
-  const askSerial = Uint8Array.of(0x02, 0x00, 0x02);
+  const arkDer =
+    rootOf?.root.der ??
+    (await certificate({
+      serial: Uint8Array.of(0x02, 0x00, 0x00),
+      subject: `ARK-${product}`,
+      issuer: `ARK-${product}`,
+      issuerKey: ark.privateKey,
+      spki: await spkiOf(ark.publicKey),
+      ...validity,
+    }));
+  const askSerial = intermediateSerial ?? Uint8Array.of(0x02, 0x00, 0x02);
   const askDer = await certificate({
     serial: askSerial,
     subject: `SEV-${product}`,
@@ -196,7 +203,7 @@ export async function makeAuthority({ product = "Genoa", now = NOW, intermediate
     return { cert_type: "ASK", data: [...data] };
   }
 
-  return { product, root: { product, der: arkDer }, askSerial, revocationList, makeChip, unusableIntermediate };
+  return { product, root: { product, der: arkDer }, rootKey: ark, askSerial, revocationList, makeChip, unusableIntermediate };
 }
 
 // --- HPKE, receiver side (RFC 9180 base mode), written independently of the code under test ------------

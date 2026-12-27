@@ -12,7 +12,7 @@ import { jcs } from "../src/jcs.mjs";
 import { createRelay } from "../examples/relay.mjs";
 import { createClient } from "../kubetee-e2ee.mjs";
 import { ENDPOINT, chatRequests, clientFor, clockOf, inTheMiddle, isAttestation, isChat, refused } from "./helpers/client.mjs";
-import { NOW, REFERENCE_URL, makeWorld, revocationUrl } from "./helpers/synthetic.mjs";
+import { NOW, REFERENCE_URL, makeAuthority, makeWorld, revocationUrl } from "./helpers/synthetic.mjs";
 
 const SECRET = "the patient's name is Ada Example and the diagnosis is confidential";
 const ask = (content = SECRET, extra = {}) => ({ model: "example-model", messages: [{ role: "user", content }], ...extra });
@@ -303,6 +303,57 @@ test("a held revocation list that runs out is read again, not used and not waite
   } finally {
     world.revocationList = genuine;
   }
+});
+
+test("a revocation is final, and an older revocation list is not taken in place of a newer one", async () => {
+  // An earlier intermediate of the same root, which AMD's list revokes. Whoever holds its key can
+  // make a complete envelope: genuine root, right names, a published machine, the published release.
+  const revokedAuthority = await makeAuthority({ rootOf: world.authority, intermediateSerial: Uint8Array.of(0x02, 0x00, 0x01) });
+  const chip = await revokedAuthority.makeChip({ chipId: world.instances[0].chip.chipId });
+  const forger = await world.makeInstance(100, { chip });
+  // The list as it was before the revocation: signed by the root, still within its validity.
+  const before = await world.authority.revocationList({ thisUpdate: NOW - 10 * 86_400, nextUpdate: NOW + 20 * 86_400, revoked: [] });
+  const lists = [];
+  const serving = (answers) => async (url) => {
+    if (String(url) === REFERENCE_URL) return world.publicFetch(url);
+    lists.push(String(url));
+    return new Response(answers.length > 1 ? answers.shift() : answers[0]);
+  };
+  const forging = inTheMiddle(world, { request: async (url) => (isAttestation(url) ? json(await forger.attest(new URL(url).searchParams.get("nonce"))) : null) });
+
+  // 1. The client holds the current list. The server presents the forger's envelope, and would
+  //    serve the older list to a client that asks again. The verdict of the held list is final.
+  let honest = true;
+  let client = clientFor(world, {
+    fetch: (url, init) => (honest ? world.fetch(url, init) : forging(url, init)),
+    publicFetch: serving([world.revocationList, before]),
+  });
+  await client.verify();
+  assert.equal(lists.length, 1);
+  honest = false;
+  await refused(client.verify(), "amd-revocation", /REVOKED/);
+  assert.equal(lists.length, 1, "the list was not asked for again after a revocation");
+  assert.ok(!client.keys().some((key) => key.kid === forger.kid));
+
+  // 2. An hour later the held list has aged out and is read again: the server serves the older
+  //    one. It is refused as older than a list this client accepted, with any envelope.
+  const clock = clockOf(world);
+  client = clientFor(world, { clock, fetch: (url, init) => (honest ? world.fetch(url, init) : forging(url, init)), publicFetch: serving([world.revocationList, before]) });
+  honest = true;
+  await client.verify();
+  pass(clock, 61 * 60 * 1000);
+  honest = false;
+  await refused(client.verify(), "amd-revocation", /older than/);
+  honest = true;
+  await refused(client.verify(), "amd-revocation", /older than/);
+
+  // 3. Across visits, with a storage: a new client that is served the older list first.
+  const stored = new Map();
+  const storage = { getItem: (name) => stored.get(name) ?? null, setItem: (name, value) => stored.set(name, value) };
+  await clientFor(world, { storage }).verify();
+  honest = false;
+  await refused(clientFor(world, { storage, fetch: forging, publicFetch: serving([before]) }).chat(ask()), "amd-revocation", /older than/);
+  assert.equal(chatRequests(world).filter((entry) => JSON.parse(entry.body).recipients.some((recipient) => recipient.kid === forger.kid)).length, 0);
 });
 
 test("the caller's signal reaches every fetch, the public sources included", async () => {
