@@ -85,13 +85,13 @@ pub use evidence_headers::{
     read_gateway_evidence, verify_gateway_evidence,
 };
 pub use registry::{
-    DeploymentConfigSurface, GENESIS_PREVIOUS, Record, RegistryError, SNP_MACHINE_IDENTITY_SCHEMA,
-    SnpActiveIdentity, SnpIdentityCapture, SnpIdentityMatch, SnpMachineCustody, SnpMachineIdentity,
-    SnpReleaseMatch, SnpRevokedIdentity, TRANSITION_TAG, content_hash, match_any_active_record,
+    GENESIS_PREVIOUS, Record, RegistryError, SNP_MACHINE_IDENTITY_SCHEMA, SnpActiveIdentity,
+    SnpIdentityCapture, SnpIdentityMatch, SnpMachineCustody, SnpMachineIdentity, SnpReleaseMatch,
+    SnpRevokedIdentity, TRANSITION_TAG, content_hash, match_any_active_record,
     match_any_active_record_with_identity, match_snp_machine_identity, match_snp_reference,
     match_snp_reference_with_identity, match_snp_release, registry_records, tdx_evidence_node,
-    tdx_regs, transition_hash, verify_chain_links, verify_deployment_config, verify_history,
-    verify_registry_signature,
+    tdx_regs, transition_hash, verify_backend_deployment_config, verify_chain_links,
+    verify_deployment_config, verify_history, verify_registry_signature,
 };
 pub use revocation::{CrlError, VerifiedCrl, check_endorsement, verify_amd_crl};
 pub use snp::{
@@ -841,11 +841,16 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         }
     };
 
-    // (4) Reference measurement match.
-    match verify_deployment_config(input.raw) {
-        Ok(_) => lines.push("PASS deployment-config sha384(initdata_toml) binds SNP host_data and any TDX mrconfigid".into()),
+    // (3b) The served InitData document against HOST_DATA of the report.
+    match verify_deployment_config(input.raw, &input.envelope.snp) {
+        Ok(()) => lines.push(
+            "PASS deployment-config sha384(vm_config.initdata_toml)[..32] is HOST_DATA of the SNP report"
+                .to_string(),
+        ),
         Err(e) => fail(&mut lines, format!("deployment-config: {e}")),
     }
+
+    // (4) Reference measurement match.
     reference_steps(
         &ReferenceInput {
             report: &input.envelope.snp,
@@ -870,6 +875,32 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
             }
             Some(node) => verify_tdx_relay(node, dcap, input.envelope, &now, &mut lines),
         });
+
+    // (4d) The relayed node's InitData document against MRCONFIGID of the quote
+    // from (4c). The node's JSON registers are the relay's own words: a match
+    // with them alone is reported as UNVERIFIED, never as a PASS.
+    if let Some(node) = &tdx_node {
+        match &tdx_dcap_result {
+            Some(Ok(quote)) => match verify_backend_deployment_config(node, quote) {
+                Ok(()) => lines.push(
+                    "PASS backend-deployment-config sha384(vm_config.initdata_toml) is MRCONFIGID of the verified quote"
+                        .to_string(),
+                ),
+                Err(e) => fail(&mut lines, format!("backend-deployment-config: {e}")),
+            },
+            Some(Err(())) => {
+                lines.push("SKIP backend-deployment-config tdx-quote-unverified".to_string())
+            }
+            None => match registry::backend_initdata_digest(node) {
+                Ok(_) => lines.push(
+                    "UNVERIFIED backend-deployment-config sha384(vm_config.initdata_toml) equals the node's own \
+                     mr_config_id, and this run verified no quote that signs it"
+                        .to_string(),
+                ),
+                Err(e) => fail(&mut lines, format!("backend-deployment-config: {e}")),
+            },
+        }
+    }
 
     if let Some(registry) = input.registry {
         // (3.5) Signature, then anti-rollback: chain + monotonic floor. Runs for
