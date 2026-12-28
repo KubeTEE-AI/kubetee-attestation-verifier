@@ -145,7 +145,8 @@ pub struct TdxDcapInput<'a> {
 
 pub struct VerifyInput<'a> {
     /// Optional externally pinned Attestation Service EAR verification policy.
-    /// Required whenever raw.appraisal.ear_token is present.
+    /// With it, a present raw.appraisal.ear_token must satisfy it; without it
+    /// the token is not checked and `trustee-ear` is a SKIP line.
     pub ear_policy: Option<&'a ear::EarVerificationPolicy<'a>>,
     /// Exact, full evidence bundle, not a compact inline header envelope.
     pub raw: &'a serde_json::Value,
@@ -807,14 +808,18 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
         &mut lines,
     );
 
-    // Optional boot EAR: absence changes nothing; presence requires an
-    // externally pinned AS policy. Never use the token to waive a failed AMD
-    // report, request binding, registry, or request-possession check.
+    // Optional boot EAR: absence changes nothing. A present token is checked
+    // against the caller's externally pinned AS policy; without a policy the
+    // line says that it was not checked. Never use the token to waive a failed
+    // AMD report, request binding, registry, or request-possession check.
     if snp_verified {
         match ear::verify_optional(input.raw, &input.envelope.snp, input.ear_policy, input.now_iso) {
             Ok(ear::EarOutcome::Absent) => {
                 lines.push("SKIP trustee-ear optional appraisal absent".to_string())
             }
+            Ok(ear::EarOutcome::NoPolicy) => lines.push(
+                "SKIP trustee-ear token present, not checked: no policy given".to_string(),
+            ),
             Ok(ear::EarOutcome::Verified { submodules }) => lines.push(format!(
                 "PASS trustee-ear ES256 pinned-jwks issuer+profile+time+AR4SI submodules={submodules}+SNP-chip-id+launch-measurement"
             )),

@@ -4,6 +4,8 @@
 //! report or possession proof. Its only trust root is the caller-pinned JWKS;
 //! token-supplied `jwk`, `jku`, `x5c`, and `x5u` values are deliberately not
 //! consulted. The actual v0.23.0 producer signs ES256 over an EC P-256 key.
+//! Without a caller policy a present token is not checked, and the outcome says
+//! so; it is never reported as verified.
 use crate::envelope::SnpReport;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::jwk::{
@@ -25,7 +27,11 @@ pub struct EarVerificationPolicy<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EarOutcome {
     Absent,
-    Verified { submodules: usize },
+    /// A token is present and the caller gave no policy: nothing was checked.
+    NoPolicy,
+    Verified {
+        submodules: usize,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -355,6 +361,10 @@ fn linked_identity(cpu: &Map<String, Value>) -> EarResult<(&str, &str)> {
 
 /// Verify an optional EAR against an already authenticated current SNP report.
 /// Callers must perform AMD chain and report-signature verification first.
+///
+/// With a `policy`, a present token must satisfy all of it. Without one the
+/// token is not read ([`EarOutcome::NoPolicy`]); an `appraisal` or `ear_token`
+/// of the wrong JSON type is an error either way.
 pub fn verify_optional(
     raw: &Value,
     current_report: &SnpReport,
@@ -364,9 +374,9 @@ pub fn verify_optional(
     let Some(token) = optional_token(raw)? else {
         return Ok(EarOutcome::Absent);
     };
-    let policy = policy.ok_or_else(|| {
-        reject("present ear_token requires an explicit external AS verification policy")
-    })?;
+    let Some(policy) = policy else {
+        return Ok(EarOutcome::NoPolicy);
+    };
     validate_policy(policy)?;
     let claims = decode_and_authenticate(token, policy)?;
     let claims = claims

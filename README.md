@@ -150,7 +150,7 @@ these words:
 |---|---|---|
 | `PASS` | the check ran and holds | |
 | `FAIL` | the check ran and does not hold, or a required input is missing | fails |
-| `SKIP` | the check did not run, and the line says why: its optional input is absent, or a check it depends on failed (that check has its own FAIL line) | unchanged |
+| `SKIP` | the check did not run, and the line says why: its optional input is absent, the caller gave no policy for it (`trustee-ear` without `--ear-jwks`, `--ear-issuer` and `--ear-profile`), or a check it depends on failed (that check has its own FAIL line) | unchanged |
 | `UNPINNED` | measurements matched, and the signed document pins no machine | unchanged; in `verify-backend` listed as not proven, exit code `3` |
 | `UNPROVEN` | the evidence does not carry what the check needs, so the property is not shown | unchanged; in `verify-backend` listed as not proven, exit code `3` |
 | `UNVERIFIED` | data is present that this verifier does not verify | unchanged; in `verify-backend` listed as not proven, exit code `3` |
