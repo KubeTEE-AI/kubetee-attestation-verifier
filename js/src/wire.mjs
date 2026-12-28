@@ -17,7 +17,19 @@ const subtle = globalThis.crypto.subtle;
 export const VERSION = "kubetee-e2ee/1";
 export const SUITE = "hpke-base-x25519-hkdf-sha256-aes-256-gcm";
 export const CONTENT_TYPE = "application/kubetee-e2ee+json";
-export const PATH = "/v1/chat/completions";
+/**
+ * The routes that take an encrypted request, by the name of the client's method. Each has this one
+ * name: it is part of what is encrypted, so a request opens on its own route only.
+ */
+export const PATHS = Object.freeze({
+  chat: "/v1/chat/completions",
+  responses: "/v1/responses",
+  messages: "/v1/messages",
+  embeddings: "/v1/embeddings",
+  decisions: "/v1/decisions",
+  systemone: "/v1/systemone",
+  images: "/v1/images/generations",
+});
 /** The gateway refuses a request with more recipients. */
 export const MAX_RECIPIENTS = 16;
 /** The gateway refuses a larger request document. */
@@ -140,9 +152,10 @@ export function x25519FromSpki(spkiB64Url) {
 // --- the request ----------------------------------------------------------------------------------------
 
 /**
- * Seal one chat request to every key in `keys`.
+ * Seal one request to every key in `keys`.
  *
- * @param {Uint8Array} plaintext  the chat request as JSON in UTF-8
+ * @param {string} path  the route the request is for, one of `PATHS`
+ * @param {Uint8Array} plaintext  the request as JSON in UTF-8
  * @param {Map<string, Uint8Array>} keys  key id -> 32-byte X25519 public key; every one of them
  *        must have passed the attestation check
  * @param {string} ts  the client's time in Unix seconds, decimal
@@ -150,7 +163,7 @@ export function x25519FromSpki(spkiB64Url) {
  * @returns {Promise<{document: string, contentKey: Uint8Array}>}  the request document and the
  *          content key that opens the answer. A content key is used for one document.
  */
-export async function sealRequest(plaintext, keys, ts, fixed = {}) {
+export async function sealRequest(path, plaintext, keys, ts, fixed = {}) {
   if (keys.size < 1 || keys.size > MAX_RECIPIENTS) fail("request", `a request names 1 to ${MAX_RECIPIENTS} keys`);
   if (!/^[1-9][0-9]*$/.test(ts)) fail("request", "the time is not Unix seconds in decimal");
   const contentKey = fixed.contentKey ?? randomBytes(32);
@@ -162,7 +175,7 @@ export async function sealRequest(plaintext, keys, ts, fixed = {}) {
   }
   const key = await hkdf(contentKey, ZERO_SALT, utf8(`${VERSION} request key`), 32);
   const iv = await hkdf(contentKey, ZERO_SALT, utf8(`${VERSION} request iv`), 12);
-  const aad = utf8(`${VERSION}\nrequest\nPOST\n${PATH}\n${ts}`);
+  const aad = utf8(`${VERSION}\nrequest\nPOST\n${path}\n${ts}`);
   const imported = await subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
   const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad, tagLength: 128 }, imported, pad(plaintext)));
   // Only ASCII without a backslash, as the gateway requires: key ids are hex, the rest is base64url.

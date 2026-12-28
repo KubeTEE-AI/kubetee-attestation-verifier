@@ -12,7 +12,7 @@ import { jcs } from "../src/jcs.mjs";
 import { createRelay } from "../examples/relay.mjs";
 import { createClient } from "../kubetee-e2ee.mjs";
 import { ENDPOINT, chatRequests, clientFor, clockOf, inTheMiddle, isAttestation, isChat, refused } from "./helpers/client.mjs";
-import { NOW, REFERENCE_URL, makeAuthority, makeWorld, revocationUrl } from "./helpers/synthetic.mjs";
+import { NOW, REFERENCE_URL, ROUTES, makeAuthority, makeWorld, revocationUrl } from "./helpers/synthetic.mjs";
 
 const SECRET = "the patient's name is Ada Example and the diagnosis is confidential";
 const ask = (content = SECRET, extra = {}) => ({ model: "example-model", messages: [{ role: "user", content }], ...extra });
@@ -126,6 +126,75 @@ test("an event stream is decrypted as it arrives", async () => {
   assert.throws(() => answer.bytes(), /already read/);
 });
 
+/** Every route: the client's method, a request, and where its answer holds what the request said. */
+const EVERY_ROUTE = [
+  ["chat", "/v1/chat/completions", ask(), (body) => body.choices[0].message.content === `echo: ${SECRET}`],
+  ["responses", "/v1/responses", { model: "example-model", store: false, input: SECRET }, (body) => body.output[0].content[0].text === `echo: ${SECRET}`],
+  ["messages", "/v1/messages", ask(SECRET, { max_tokens: 50 }), (body) => body.content[0].text === `echo: ${SECRET}`],
+  ["embeddings", "/v1/embeddings", { model: "example-model", input: [SECRET, "two"] }, (body) => body.data[0].embedding[0] === SECRET.length && body.data.length === 2],
+  ["decisions", "/v1/decisions", { model: "example-model", input: SECRET, questions: [{ type: "predicate", name: "urgent", instructions: "Is it urgent?" }] }, (body) => body.answers[0].name === "urgent"],
+  ["systemone", "/v1/systemone", { model: "example-model", state: SECRET, questions: { urgent: { type: "noul", instructions: "Is it urgent?" } } }, (body) => body.answers.urgent.noul === 0.75],
+  ["images", "/v1/images/generations", { model: "example-model", prompt: SECRET }, (body) => atob(body.data[0].b64_json) === `image of ${SECRET}`],
+];
+
+test("every route has a method: the gateway opens the request on that route and the answer opens here", async () => {
+  assert.deepEqual(EVERY_ROUTE.map(([, path]) => path).sort(), Object.keys(ROUTES).sort());
+  const client = clientFor(world);
+  await client.chat(ask("warm up")); // the client now holds all three keys, and they serve every route
+  for (const [method, path, request, matches] of EVERY_ROUTE) {
+    reset();
+    const answer = await client[method](request);
+    assert.equal(answer.status, 200, method);
+    assert.equal(answer.stream, false, method);
+    assert.ok(matches(await answer.json()), `${method}: the answer is not the one to this request`);
+    // The gateway read exactly the request, at the route's own address, in one round trip.
+    assert.deepEqual(world.decrypted.map((text) => JSON.parse(text)), [request], method);
+    assert.deepEqual(chatRequests(world).map((entry) => entry.url), [ENDPOINT + path], method);
+    // Image generation names the row only; every other route names the model that answered.
+    assert.equal(answer.modelGroup, method === "images" ? undefined : "example-model", method);
+    assert.equal(answer.headers["x-litellm-model-id"], "row-1", method);
+    assertNothingLeaked();
+  }
+});
+
+test("streams with named events are decrypted as they arrive", async () => {
+  const client = clientFor(world);
+  const all = async (answer) => {
+    assert.equal(answer.stream, true);
+    const events = [];
+    for await (const event of answer.events()) events.push(JSON.parse(event));
+    return events;
+  };
+  let events = await all(await client.responses({ model: "example-model", store: false, stream: true, input: "one two three" }));
+  assert.equal(events.filter((event) => event.type === "response.output_text.delta").map((event) => event.delta).join(""), "echo: one two three");
+  assert.equal(events.at(-1).type, "response.completed");
+  events = await all(await client.messages(ask("one two three", { stream: true, max_tokens: 50 })));
+  assert.equal(events.filter((event) => event.type === "content_block_delta").map((event) => event.delta.text).join(""), "echo: one two three");
+  assert.equal(events.at(-1).type, "message_stop");
+  events = await all(await client.images({ model: "example-model", stream: true, prompt: "a cat" }));
+  assert.deepEqual(events.map((event) => event.type), ["image_generation.partial_image", "image_generation.completed"]);
+  assert.equal(atob(events[1].b64_json), "image of a cat");
+});
+
+test("a request that is moved to another route does not open there", async () => {
+  for (const [method, path, request] of EVERY_ROUTE) {
+    const other = path === "/v1/messages" ? "/v1/chat/completions" : "/v1/messages";
+    const moved = (url, init) => world.fetch(String(url).replace(path, other), init);
+    const error = await refused(clientFor(world, { fetch: moved })[method](request), "refused", /could not open/);
+    assert.equal(error.code, "kubetee_e2ee_decrypt_failed", method);
+  }
+  assert.equal(world.decrypted.length, 0);
+});
+
+test("a Responses request is sent as written: without store:false the gateway's refusal comes back", async () => {
+  const request = { model: "example-model", input: SECRET };
+  const answer = await clientFor(world).responses(request);
+  assert.equal(answer.status, 400);
+  assert.equal(answer.ok, false);
+  assert.equal((await answer.json()).error.code, "kubetee_e2ee_store");
+  assert.deepEqual(world.decrypted.map((text) => JSON.parse(text)), [request]); // nothing was added to it
+});
+
 test("an error of the gateway is its authenticated answer, not an exception", async () => {
   const client = clientFor(world, { headers: { authorization: "Bearer wrong" } });
   const answer = await client.chat(ask());
@@ -150,6 +219,28 @@ test("the relay example passes ciphertext, the 409 and streams through, and adds
   const plain = await relay(new Request(`${ENDPOINT}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }));
   assert.equal(plain.status, 415);
   assert.equal((await relay(new Request(`${ENDPOINT}/v1/attestation?nonce=xyz`))).status, 400);
+});
+
+test("the relay example passes every encrypted route on, and no other", async () => {
+  const gateway = "https://gateway.internal.test";
+  const relay = createRelay({ apiKey: world.apiKey, gateway, fetch: world.fetch });
+  const client = clientFor(world, { fetch: (url, init) => relay(new Request(url, init)), headers: {} });
+  for (const [method, path, request, matches] of EVERY_ROUTE) {
+    const answer = await client[method](request);
+    assert.ok(matches(await answer.json()), method);
+    assert.equal(chatRequests(world).at(-1).url, gateway + path);
+  }
+  const before = world.log.length;
+  const encrypted = { method: "POST", headers: { "content-type": "application/kubetee-e2ee+json", "x-kubetee-e2ee-nonce": "ab".repeat(32) }, body: "{}" };
+  for (const path of ["/v1/images/edits", "/v1/files", "/v1/completions", "/v1/chat/completions/", "/xv1/messages", "/key/generate"]) {
+    assert.equal((await relay(new Request(ENDPOINT + path, encrypted))).status, 404, path);
+  }
+  for (const path of Object.keys(ROUTES)) {
+    const plain = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" };
+    assert.equal((await relay(new Request(ENDPOINT + path, plain))).status, 415, path);
+    assert.equal((await relay(new Request(ENDPOINT + path))).status, 404, path); // a GET, as for a kept answer
+  }
+  assert.equal(world.log.length, before);
 });
 
 test("the relay example refuses a body over the format's limit and stops with its caller", async () => {

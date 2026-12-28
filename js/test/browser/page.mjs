@@ -9,7 +9,7 @@ import { concat, digest, fromBase64Url, fromHex, fromUtf8, randomBytes, toBase64
 import { PINNED_TRUST, createClientWithTrust } from "../../src/client.mjs";
 import { jcs } from "../../src/jcs.mjs";
 import { REFERENCE_SIGNING_KEY, authenticateReference } from "../../src/reference.mjs";
-import { StreamOpener, openDocument, sealRequest } from "../../src/wire.mjs";
+import { PATHS, StreamOpener, openDocument, sealRequest } from "../../src/wire.mjs";
 import { createClient } from "../../kubetee-e2ee.mjs";
 import { NOW, makeWorld } from "../helpers/synthetic.mjs";
 
@@ -54,7 +54,7 @@ async function timed(times, body) {
 await run("the published test vector", async () => {
   const vector = await (await fetch("/js/test/vector.json")).json();
   const publicKey = fromBase64Url(vector.pod_public_key);
-  const { document } = await sealRequest(utf8(vector.request_plaintext), new Map([[vector.kid, publicKey]]), vector.ts, {
+  const { document } = await sealRequest(PATHS.chat, utf8(vector.request_plaintext), new Map([[vector.kid, publicKey]]), vector.ts, {
     contentKey: fromHex(vector.content_key),
     ephemeral: { [vector.kid]: fromHex(vector.ephemeral_private_key) },
   });
@@ -97,7 +97,7 @@ const clientFor = (target, overrides = {}) =>
 const ask = (content, extra = {}) => ({ model: "example-model", messages: [{ role: "user", content }], ...extra });
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-await run("a synthetic gateway: attestation, chat and stream", async () => {
+await run("a synthetic gateway: attestation, chat, stream and other routes", async () => {
   world = await makeWorld();
   attacker = await makeWorld({ gateway: world.gateway });
   const client = clientFor(world);
@@ -107,6 +107,12 @@ await run("a synthetic gateway: attestation, chat and stream", async () => {
   let text = "";
   for await (const event of (await client.chat(ask("one two three", { stream: true }))).events()) text += JSON.parse(event).choices[0].delta.content;
   equal(text, "echo: one two three", "stream");
+  // The other routes: a plain answer, a stream with named events, and one that is not text.
+  equal((await (await client.embeddings({ model: "example-model", input: ["four"] })).json()).data[0].embedding, [4, 0.5], "embedding");
+  text = "";
+  for await (const event of (await client.responses({ model: "example-model", store: false, stream: true, input: "one two" })).events()) text += JSON.parse(event).delta ?? "";
+  equal(text, "echo: one two", "responses stream");
+  equal(atob((await (await client.images({ model: "example-model", prompt: "a cat" })).json()).data[0].b64_json), "image of a cat", "image");
 
   const options = (nonce) => ({ nonce, gateway: world.gateway, now: NOW, reference: world.reference, revocationList: async () => world.revocationList, ...world.trust });
   // The whole check of one envelope, without the time to make the envelope.

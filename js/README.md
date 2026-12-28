@@ -1,9 +1,9 @@
 # kubetee-e2ee for browsers
 
 A small library a web application loads in the page. It checks the KubeTEE
-gateway's hardware attestation **in the browser**, and then encrypts chat
-requests to the gateway (`kubetee-e2ee/1`), so that the application's own server,
-which sits between the browser and the gateway, relays ciphertext only.
+gateway's hardware attestation **in the browser**, and then encrypts requests to
+the gateway (`kubetee-e2ee/1`), so that the application's own server, which sits
+between the browser and the gateway, relays ciphertext only.
 
 - The page makes its own nonce, gets the gateway's attestation, and runs every
   check of it: the AMD SEV-SNP report and its certificate chain up to an AMD root
@@ -17,14 +17,15 @@ which sits between the browser and the gateway, relays ciphertext only.
   plain.
 
 Plain ES modules with JSDoc types, WebCrypto only, no dependency, no build step.
-About 3,300 lines in 12 files: 158 KB as source, 46 KB compressed (30 KB
+About 3,300 lines in 12 files: 160 KB as source, 47 KB compressed (30 KB
 without the comments).
 
 **What this is not.** It is client-to-gateway encryption. The gateway decrypts
 the request inside its TEE, and from there the request goes to the model as any
 other request does. This library says nothing about the path from the gateway to
 the model, and it must not be described as encryption up to the model. It covers
-`POST /v1/chat/completions` only.
+the seven routes [below](#the-routes); image edits, audio, files, video and MCP
+have no encrypted form.
 
 ## Use it in the page
 
@@ -101,12 +102,51 @@ model name to another model.
 answering instance names the processors that may serve, and `"unpinned"` when
 that list does not; `verify()` returns the same value.
 
-Options of `createClient`:
+## The routes
+
+Each route has a method. All of them take the body of a plain call of that route
+and send it as it is, take the same second argument, and return the same kind of
+answer; everything said about `chat` above holds for each.
+
+| Method | Route | Streams |
+|---|---|---|
+| `chat` | `POST /v1/chat/completions` | yes |
+| `responses` | `POST /v1/responses` | yes |
+| `messages` | `POST /v1/messages` (Anthropic) | yes |
+| `embeddings` | `POST /v1/embeddings` | no |
+| `decisions` | `POST /v1/decisions` | no |
+| `systemone` | `POST /v1/systemone` | no |
+| `images` | `POST /v1/images/generations` | where the model does |
+
+```js
+const answer = await kubetee.responses({ model: "<a model of the gateway>", store: false, input: "Hello" });
+const vectors = await kubetee.embeddings({ model: "<an embedding model>", input: ["Hello"] });
+```
+
+- **`responses` needs `"store": false`.** A provider keeps the answer otherwise,
+  and your server, which holds the API key, could fetch it in clear. The gateway
+  answers any other request with status 400 and the code `kubetee_e2ee_store`.
+  That includes `"background": true` and the members `extra_body`, `kwargs` and
+  `additional_drop_params`. The library adds nothing by itself.
+- **Named events.** `events()` gives the JSON of each event. On Responses,
+  Messages and images it holds the event's name as `type`.
+- **`images` does not say which model answered.** `answer.modelGroup` is
+  `undefined`; `answer.headers["x-litellm-model-id"]` names the row that
+  answered. Ask for `"response_format": "b64_json"`: an image behind a `url` is
+  fetched from elsewhere, outside this encryption.
+- **Size.** The library reads an answer of up to 64 MiB, as it arrives
+  encrypted. A larger one fails with `transport`, after it was made and billed. For
+  embeddings of 4,096 numbers that is about 700 texts in one request, or about
+  2,200 with `"encoding_format": "base64"`.
+- **A request is for one route.** Its path is part of what is encrypted: your
+  server cannot send it to another route.
+
+## Options of `createClient`
 
 | Option | |
 |---|---|
 | `gateway` | Required. The gateway's host name. |
-| `endpoint` | Base URL of the relay or of the gateway. `/v1/attestation` and `/v1/chat/completions` are appended. Default `https://<gateway>`. |
+| `endpoint` | Base URL of the relay or of the gateway. `/v1/attestation` and the path of each route are appended. Default `https://<gateway>`. |
 | `headers` | Extra request headers, anything `new Headers()` takes or a function that returns it (your session; or `Authorization` when the page calls the gateway directly with the user's own key). They travel in clear. `Content-Type` and `X-KubeTEE-E2EE-Nonce` are the library's own, in any spelling. |
 | `fetch` | Used for the calls to `endpoint`. |
 | `publicFetch` | Used for the two public sources: `https://kubetee.ai/.well-known/tee-measurements.json` and AMD's revocation list at `https://kdsintf.amd.com/vcek/v1/<product>/crl`. Browsers may read both directly. Both are signed, so they may also go through your server: a server that withholds them stops the client, and the most it can do otherwise is serve an older copy that is still valid. |
@@ -117,7 +157,8 @@ reference values.
 
 ## The relay on your server
 
-Your server adds the API key and passes the rest through. It needs two routes.
+Your server adds the API key and passes the rest through. It needs one route for
+the attestation, and one for each kind of request your page makes.
 [`examples/relay.mjs`](examples/relay.mjs) is a complete one, written against
 the standard `Request` and `Response`:
 
@@ -128,15 +169,21 @@ const relay = createRelay({ apiKey: process.env.KUBETEE_API_KEY });   // the key
 
 // GET  /api/kubetee/v1/attestation        -> relay(request)
 // POST /api/kubetee/v1/chat/completions   -> relay(request)
+// ... and the other routes your page uses
 ```
 
 What a relay must do, whatever it is written in:
 
 - `GET .../v1/attestation?nonce=<64 hex>&e2ee=1`: pass to the gateway and return
   the body as it is.
-- `POST .../v1/chat/completions` with `Content-Type:
-  application/kubetee-e2ee+json`: add `Authorization: Bearer <API key>`, pass the
-  body and the `X-KubeTEE-E2EE-Nonce` header as they are, no query string.
+- `POST .../v1/chat/completions`, or another of [the routes](#the-routes), with
+  `Content-Type: application/kubetee-e2ee+json`: send it to the same path of the
+  gateway, add `Authorization: Bearer <API key>`, pass the body and the
+  `X-KubeTEE-E2EE-Nonce` header as they are, no query string. The example passes
+  no other header on. Add the ones your page needs, for example `anthropic-beta`
+  for `messages`; they travel in clear.
+- Pass only the routes your page uses. Each one lets a browser spend your API key
+  in another way.
 - Refuse a body over 16 MiB (the gateway's limit) before sending anything on,
   and stop the call to the gateway when the browser goes away.
 - Return the gateway's status, body and `Content-Type` as they are, without
@@ -153,8 +200,8 @@ the models a browser can reach, limit them on the API key at the gateway.
 ## What your server still sees
 
 That a request was made and when, its size to within 256 bytes, the HTTP status,
-which model answered and what it cost (the gateway sends both in clear so that
-you can bill), and the number and timing of stream events. It holds the API key,
+which route was called, which model answered and what it cost (the gateway sends
+both in clear so that you can bill), and the number and timing of stream events. It holds the API key,
 so it can make requests of its own, refuse or delay a request, cut a stream
 (the page notices), or send a request document a second time within five minutes
 (the gateway then answers again, and bills the key again; the server cannot read

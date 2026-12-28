@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import { fromBase64Url, fromHex, fromUtf8, toBase64Url, utf8, concat } from "../src/bytes.mjs";
 import { KubeTeeE2eeError } from "../src/errors.mjs";
-import { StreamOpener, keyId, openDocument, pad, sealRequest, x25519FromSpki } from "../src/wire.mjs";
+import { PATHS, StreamOpener, keyId, openDocument, pad, sealRequest, x25519FromSpki } from "../src/wire.mjs";
 
 const vector = JSON.parse(readFileSync(new URL("./vector.json", import.meta.url), "utf8"));
 const publicKey = fromBase64Url(vector.pod_public_key);
@@ -42,7 +42,7 @@ test("the key id is the SHA-256 of the key's SubjectPublicKeyInfo", async () => 
 });
 
 test("the request document is the vector's, byte for byte", async () => {
-  const { document } = await sealRequest(utf8(vector.request_plaintext), new Map([[vector.kid, publicKey]]), vector.ts, {
+  const { document } = await sealRequest(PATHS.chat, utf8(vector.request_plaintext), new Map([[vector.kid, publicKey]]), vector.ts, {
     contentKey,
     ephemeral: { [vector.kid]: fromHex(vector.ephemeral_private_key) },
   });
@@ -51,8 +51,8 @@ test("the request document is the vector's, byte for byte", async () => {
 
 test("every request gets a new content key and a new encapsulation", async () => {
   const keys = new Map([[vector.kid, publicKey]]);
-  const a = await sealRequest(utf8("{}"), keys, "1800000000");
-  const b = await sealRequest(utf8("{}"), keys, "1800000000");
+  const a = await sealRequest(PATHS.chat, utf8("{}"), keys, "1800000000");
+  const b = await sealRequest(PATHS.chat, utf8("{}"), keys, "1800000000");
   assert.notDeepEqual(a.contentKey, b.contentKey);
   assert.notEqual(JSON.parse(a.document).recipients[0].wk, JSON.parse(b.document).recipients[0].wk);
   assert.notEqual(JSON.parse(a.document).ct, JSON.parse(b.document).ct);
@@ -60,12 +60,12 @@ test("every request gets a new content key and a new encapsulation", async () =>
 });
 
 test("a request is refused before it is built when it cannot be the format", async () => {
-  await refused(sealRequest(utf8("{}"), new Map(), "1800000000"), "request");
-  await refused(sealRequest(utf8("{}"), new Map([[vector.kid, publicKey]]), "01800000000"), "request");
+  await refused(sealRequest(PATHS.chat, utf8("{}"), new Map(), "1800000000"), "request");
+  await refused(sealRequest(PATHS.chat, utf8("{}"), new Map([[vector.kid, publicKey]]), "01800000000"), "request");
   const many = new Map(Array.from({ length: 17 }, (_, i) => [i.toString(16).padStart(64, "0"), publicKey]));
-  await refused(sealRequest(utf8("{}"), many, "1800000000"), "request");
+  await refused(sealRequest(PATHS.chat, utf8("{}"), many, "1800000000"), "request");
   // The all-zero key is a point of small order: every shared secret with it is zero.
-  await refused(sealRequest(utf8("{}"), new Map([[vector.kid, new Uint8Array(32)]]), "1800000000"), "e2ee-key");
+  await refused(sealRequest(PATHS.chat, utf8("{}"), new Map([[vector.kid, new Uint8Array(32)]]), "1800000000"), "e2ee-key");
 });
 
 test("padding hides the exact length", () => {

@@ -11,11 +11,11 @@
 //
 //   const relay = createRelay({ apiKey: process.env.KUBETEE_API_KEY });
 //   export const GET = relay;     // .../v1/attestation
-//   export const POST = relay;    // .../v1/chat/completions
+//   export const POST = relay;    // .../v1/chat/completions, and the other ROUTES your page uses
 //
 // THIS FILE DOES NOT KNOW WHO IS CALLING. Put the application's own checks in front of it: who is
 // signed in, how much they may spend, how often they may call. Without them, anyone who can reach
-// the POST route spends the application's API key. The relay cannot see what a request asks for:
+// a POST route spends the application's API key. The relay cannot see what a request asks for:
 // the model's name is inside the ciphertext. To limit which models a browser can reach, limit them
 // on the API key itself, at the gateway.
 
@@ -23,6 +23,16 @@ const CONTENT_TYPE = "application/kubetee-e2ee+json";
 /** The largest request document the gateway takes (16 MiB). A larger one is not sent on. */
 const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
 const NONCE = /^[0-9a-f]{64}$/;
+/** The routes on which the gateway takes an encrypted request. Take out what your page does not use. */
+const ROUTES = [
+  "/v1/chat/completions",
+  "/v1/responses",
+  "/v1/messages",
+  "/v1/embeddings",
+  "/v1/decisions",
+  "/v1/systemone",
+  "/v1/images/generations",
+];
 
 /** Reads a request body up to `limit` bytes; `null` when it is larger. */
 async function readUpTo(request, limit) {
@@ -93,8 +103,9 @@ export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch 
       return passThrough(await fetch(`${gateway}/v1/attestation?nonce=${nonce}&e2ee=1`, { signal: request.signal }));
     }
 
-    // The chat request: ciphertext in, ciphertext out. Plain requests are not relayed on this route.
-    if (request.method === "POST" && url.pathname.endsWith("/v1/chat/completions")) {
+    // A request: ciphertext in, ciphertext out. Plain requests are not relayed.
+    const route = ROUTES.find((path) => url.pathname.endsWith(path));
+    if (request.method === "POST" && route) {
       if ((request.headers.get("content-type") ?? "").split(";")[0].trim() !== CONTENT_TYPE) {
         return new Response("only encrypted requests are relayed", { status: 415 });
       }
@@ -102,7 +113,7 @@ export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch 
       if (!NONCE.test(nonce)) return new Response("bad nonce", { status: 400 });
       const body = await readUpTo(request, MAX_DOCUMENT_BYTES);
       if (body === null) return new Response("the request is too large", { status: 413 });
-      const upstream = await fetch(`${gateway}/v1/chat/completions`, {
+      const upstream = await fetch(gateway + route, {
         method: "POST",
         headers: { authorization: `Bearer ${apiKey}`, "content-type": CONTENT_TYPE, "x-kubetee-e2ee-nonce": nonce },
         body,

@@ -21,7 +21,7 @@ import {
 } from "../../src/bytes.mjs";
 import { jcs } from "../../src/jcs.mjs";
 import { SIGNED_LENGTH, encodeReport, readReport } from "../../src/snp-report.mjs";
-import { CONTENT_TYPE, PATH, SUITE, VERSION, pad } from "../../src/wire.mjs";
+import { CONTENT_TYPE, SUITE, VERSION, pad } from "../../src/wire.mjs";
 import * as der from "./der-build.mjs";
 import { referenceSigner } from "./sign.mjs";
 
@@ -33,6 +33,53 @@ export const REFERENCE_URL = "https://kubetee.ai/.well-known/tee-measurements.js
 export const revocationUrl = (product) => `https://kdsintf.amd.com/vcek/v1/${product}/crl`;
 
 const PROTOCOL = "kubetee.attestation.v2";
+
+/** A named event, as Responses, Messages and images stream them. */
+const named = (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+const lastOf = (messages) => messages.at(-1).content;
+/**
+ * The routes on which the gateway takes an encrypted request, written out here a second time: a
+ * wrong name in the library must not find the same wrong name in its tests. `answer` and `stream`
+ * are what a plain call of the route gives, in small.
+ */
+export const ROUTES = {
+  "/v1/chat/completions": {
+    answer: (r) => ({ id: "chatcmpl-synthetic", model: r.model, choices: [{ message: { role: "assistant", content: `echo: ${lastOf(r.messages)}` } }] }),
+    stream: (r) => [
+      ...`echo: ${lastOf(r.messages)}`.split(" ").map((word, i) => `data: ${JSON.stringify({ choices: [{ delta: { content: (i ? " " : "") + word } }] })}\n\n`),
+      "data: [DONE]\n\n",
+    ],
+  },
+  "/v1/responses": {
+    answer: (r) => ({ id: "resp-synthetic", object: "response", model: r.model, output: [{ type: "message", content: [{ type: "output_text", text: `echo: ${r.input}` }] }] }),
+    stream: (r) => [
+      ...`echo: ${r.input}`.split(" ").map((word, i) => named({ type: "response.output_text.delta", delta: (i ? " " : "") + word })),
+      named({ type: "response.completed", response: { id: "resp-synthetic" } }),
+    ],
+  },
+  "/v1/messages": {
+    answer: (r) => ({ id: "msg-synthetic", type: "message", model: r.model, content: [{ type: "text", text: `echo: ${lastOf(r.messages)}` }] }),
+    stream: (r) => [
+      named({ type: "message_start", message: { id: "msg-synthetic" } }),
+      ...`echo: ${lastOf(r.messages)}`.split(" ").map((word, i) => named({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: (i ? " " : "") + word } })),
+      named({ type: "message_stop" }),
+    ],
+  },
+  "/v1/embeddings": { answer: (r) => ({ object: "list", model: r.model, data: [r.input].flat().map((text, index) => ({ index, embedding: [text.length, 0.5] })) }) },
+  "/v1/decisions": { answer: (r) => ({ model: r.model, answers: r.questions.map(({ name }) => ({ type: "predicate", name, probability: 0.75 })) }) },
+  "/v1/systemone": { answer: (r) => ({ model: r.model, answers: Object.fromEntries(Object.keys(r.questions).map((name) => [name, { type: "noul", noul: 0.75 }])) }) },
+  // The one route whose answer does not name the model group.
+  "/v1/images/generations": {
+    noModelGroup: true,
+    answer: (r) => ({ created: NOW, data: [{ b64_json: b64(utf8(`image of ${r.prompt}`)) }] }),
+    stream: (r) => [
+      named({ type: "image_generation.partial_image", partial_image_index: 0, b64_json: b64(utf8("half an image")) }),
+      named({ type: "image_generation.completed", b64_json: b64(utf8(`image of ${r.prompt}`)) }),
+    ],
+  },
+};
+/** The route a URL names. The endpoint may have a path of its own in front of it. */
+const routeOf = (pathname) => Object.keys(ROUTES).find((route) => pathname.endsWith(route));
 const PSS_WITH_TRAILER = fromHex(
   "304606092a864886f70d01010a3039a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d0609608648016503040202" +
     "0500a203020130a303020101",
@@ -309,7 +356,6 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
     /** @type {any[]} */
     instances: [],
     /** The model behind the gateway: gets the decrypted chat request, returns the answer body. */
-    model: (request) => ({ id: "chatcmpl-synthetic", model: request.model, choices: [{ message: { role: "assistant", content: `echo: ${request.messages.at(-1).content}` } }] }),
   };
   let turn = 0;
   const pick = (request) => (world.route ? world.route(request, world.instances) : world.instances[turn++ % world.instances.length]);
@@ -431,10 +477,12 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
     }
     instance.bind = bind;
 
-    /** Answers one encrypted chat request, as the gateway's encryption layer does. */
-    instance.chat = async (request) => {
+    /** Answers one encrypted request, as the gateway's encryption layer does. */
+    instance.answer = async (request) => {
       instance.calls += 1;
       const url = new URL(request.url);
+      const path = routeOf(url.pathname);
+      if (!path) return refusal(415, "kubetee_e2ee_unsupported_route");
       if (url.search) return refusal(400, "kubetee_e2ee_malformed");
       let document;
       try {
@@ -456,7 +504,7 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
         contentKey = await hpkeOpen(e2ee.privateKey, publicKey, utf8(`${VERSION} key ${kid}`), fromBase64Url(mine.wk));
         const key = await hkdf(contentKey, new Uint8Array(32), `${VERSION} request key`, 32);
         const iv = await hkdf(contentKey, new Uint8Array(32), `${VERSION} request iv`, 12);
-        plaintext = unpad(await gcm("decrypt", key, iv, `${VERSION}\nrequest\nPOST\n${PATH}\n${document.ts}`, fromBase64Url(document.ct)));
+        plaintext = unpad(await gcm("decrypt", key, iv, `${VERSION}\nrequest\nPOST\n${path}\n${document.ts}`, fromBase64Url(document.ct)));
       } catch {
         return refusal(400, "kubetee_e2ee_decrypt_failed");
       }
@@ -466,29 +514,33 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
 
       const text = fromUtf8(plaintext);
       world.decrypted.push(text);
-      const chat = JSON.parse(text);
+      const asked = JSON.parse(text);
+      const route = ROUTES[path];
+      const group = route.noModelGroup ? {} : { "x-litellm-model-group": String(asked.model) };
       const sealer = await recordSealer(contentKey);
       const authorized = request.headers.authorization === `Bearer ${world.apiKey}`;
       const meta = (status, contentType) =>
         sealer.seal(
-          utf8(JSON.stringify({ status, content_type: contentType, headers: { "x-litellm-model-group": chat.model, "x-litellm-model-id": "row-1" }, kid })),
+          utf8(JSON.stringify({ status, content_type: contentType, headers: { ...group, "x-litellm-model-id": "row-1" }, kid })),
           false,
         );
-      const clear = { "x-kubetee-e2ee": VERSION, "x-kubetee-e2ee-key-id": kid, "x-litellm-model-group": String(chat.model) };
-      if (!authorized) {
-        const body = { v: VERSION, kid, salt: toBase64Url(sealer.salt), meta: await meta(401, "application/json") };
-        body.data = await sealer.seal(utf8(JSON.stringify({ error: { message: "Authentication Error", code: "401" } })), true);
-        return new Response(JSON.stringify(body), { status: 401, headers: { "content-type": CONTENT_TYPE, ...clear } });
+      const clear = { "x-kubetee-e2ee": VERSION, "x-kubetee-e2ee-key-id": kid, ...group };
+      const whole = async (status, content) => {
+        const body = { v: VERSION, kid, salt: toBase64Url(sealer.salt), meta: await meta(status, "application/json") };
+        body.data = await sealer.seal(utf8(JSON.stringify(content)), true);
+        return new Response(JSON.stringify(body), { status, headers: { "content-type": CONTENT_TYPE, ...clear } });
+      };
+      if (path === "/v1/responses" && (asked.store !== false || asked.background)) {
+        return whole(400, { error: { message: 'must be a JSON object with "store": false', type: "invalid_request_error", param: "store", code: "kubetee_e2ee_store" } });
       }
-      if (chat.stream) {
-        const words = `echo: ${chat.messages.at(-1).content}`.split(" ");
-        const inner = words.map((word, i) => `data: ${JSON.stringify({ choices: [{ delta: { content: (i ? " " : "") + word } }] })}\n\n`);
-        inner.push("data: [DONE]\n\n");
+      if (!authorized) return whole(401, { error: { message: "Authentication Error", code: "401" } });
+      if (asked.stream && route.stream) {
+        const inner = route.stream(asked);
         const events = [`data: ${JSON.stringify({ t: "start", v: VERSION, kid, salt: toBase64Url(sealer.salt), meta: await meta(200, "text/event-stream") })}\n\n`];
         // A record boundary is not an event boundary: split the inner stream at odd places.
-        const whole = utf8(inner.join(""));
-        for (let at = 0; at < whole.length; at += 37) {
-          events.push(`data: ${JSON.stringify({ t: "data", d: await sealer.seal(whole.subarray(at, at + 37), false) })}\n\n`);
+        const bytes = utf8(inner.join(""));
+        for (let at = 0; at < bytes.length; at += 37) {
+          events.push(`data: ${JSON.stringify({ t: "data", d: await sealer.seal(bytes.subarray(at, at + 37), false) })}\n\n`);
         }
         events.push(`data: ${JSON.stringify({ t: "end", d: await sealer.seal(new Uint8Array(0), true) })}\n\n`);
         // One event for each read, as a connection delivers them.
@@ -501,9 +553,7 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
         });
         return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream", ...clear } });
       }
-      const body = { v: VERSION, kid, salt: toBase64Url(sealer.salt), meta: await meta(200, "application/json") };
-      body.data = await sealer.seal(utf8(JSON.stringify(world.model(chat))), true);
-      return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": CONTENT_TYPE, ...clear } });
+      return whole(200, route.answer(asked));
     };
     return instance;
   }
@@ -551,13 +601,11 @@ export async function makeWorld({ gateway = "llm.example.test", instances = 3, n
       const envelope = await pick(request).attest(nonce, { e2ee: parsed.searchParams.get("e2ee") === "1" });
       return new Response(JSON.stringify(envelope), { status: 200, headers: { "content-type": "application/json" } });
     }
-    if (method === "POST" && parsed.pathname.endsWith(PATH)) {
-      if ((headers["content-type"] ?? "").split(";")[0].trim() !== CONTENT_TYPE) {
-        // A plain call. No test may ever get here with a prompt: the tests assert it.
-        world.plainCalls = (world.plainCalls ?? 0) + 1;
-        return new Response(JSON.stringify(world.model(JSON.parse(body))), { status: 200, headers: { "content-type": "application/json" } });
-      }
-      return pick(request).chat(request);
+    if (method === "POST") {
+      if ((headers["content-type"] ?? "").split(";")[0].trim() === CONTENT_TYPE) return pick(request).answer(request);
+      // A plain call. No test may ever get here with a prompt: the tests assert it.
+      world.plainCalls = (world.plainCalls ?? 0) + 1;
+      return new Response(JSON.stringify({ plain: true }), { status: 200, headers: { "content-type": "application/json" } });
     }
     return new Response("not found", { status: 404 });
   };

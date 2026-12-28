@@ -29,7 +29,7 @@
  *   "e2ee-domain"             the key belongs to another gateway name
  *
  * the exchange
- *   "request"                 the chat request cannot be sent in this format
+ *   "request"                 the request cannot be sent in this format
  *   "transport"               the attestation, the published list or AMD's list could not be fetched
  *   "refused"                 the gateway's encryption layer refused the request (`code` says why)
  *   "key-limit"               too many instances answered that they hold none of the keys
