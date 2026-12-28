@@ -2,7 +2,7 @@
 // Licence: PolyForm Shield 1.0.0, https://polyformproject.org/licenses/shield/1.0.0
 //
 // The client: it gets the gateway's attestation, checks all of it, keeps the keys that passed, and
-// sends chat requests encrypted to them. It never sends a request in plain, whatever answer it gets.
+// sends requests encrypted to them. It never sends a request in plain, whatever answer it gets.
 
 import { AMD_ROOTS } from "./amd-roots.mjs";
 import { NO_CERTIFICATES, STALE_LIST } from "./amd.mjs";
@@ -10,7 +10,7 @@ import { verifyAttestation } from "./attestation.mjs";
 import { ByteCollector, fromUtf8, randomBytes, toHex, utf8 } from "./bytes.mjs";
 import { KubeTeeE2eeError, fail } from "./errors.mjs";
 import { REFERENCE_SIGNING_KEY, REFERENCE_URL, authenticateReference } from "./reference.mjs";
-import { CONTENT_TYPE, EventSplitter, MAX_RECIPIENTS, PATH, StreamOpener, openDocument, sealRequest } from "./wire.mjs";
+import { CONTENT_TYPE, EventSplitter, MAX_RECIPIENTS, PATHS, StreamOpener, openDocument, sealRequest } from "./wire.mjs";
 
 /** A request is sent at most this many times: once, and once more for each new key it accepts. */
 const MAX_NEW_KEYS_PER_REQUEST = 5;
@@ -62,8 +62,8 @@ export const PINNED_TRUST = Object.freeze({
  *   accepted only when the hardware report attests it for exactly this name.
  * @property {string} [endpoint]
  *   Where requests are sent: the base URL of the application's relay (for example
- *   `https://app.example/api/kubetee`), or of the gateway itself. `/v1/attestation` and
- *   `/v1/chat/completions` are appended. Defaults to `https://<gateway>`.
+ *   `https://app.example/api/kubetee`), or of the gateway itself. `/v1/attestation` and the path
+ *   of each route (`/v1/chat/completions`, ...) are appended. Defaults to `https://<gateway>`.
  * @property {typeof fetch} [fetch]
  *   Used for the calls to `endpoint`. Defaults to the global `fetch`.
  * @property {Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>)} [headers]
@@ -81,12 +81,14 @@ export const PINNED_TRUST = Object.freeze({
  *
  * @typedef {import("./attestation.mjs").VerifiedKey} VerifiedKey
  *
- * @typedef {object} ChatAnswer
+ * @typedef {object} Answer
  * @property {number} status         the gateway's HTTP status, from the encrypted answer
  * @property {boolean} ok            status 200 to 299
  * @property {string} contentType    of the decrypted body
  * @property {Record<string, string>} headers  the response headers the gateway encrypted
- * @property {string | undefined} modelGroup   which model answered (`x-litellm-model-group`)
+ * @property {string | undefined} modelGroup
+ *   Which model answered (`x-litellm-model-group`). The gateway does not name it for image
+ *   generation; `headers["x-litellm-model-id"]` then has the row that answered.
  * @property {string} kid            the key id of the instance that answered
  * @property {"pinned" | "unpinned"} machineIdentity
  *   Whether the published list that admitted that instance names the machines. "unpinned" means
@@ -98,9 +100,21 @@ export const PINNED_TRUST = Object.freeze({
  * @property {() => Promise<string>} text  the whole decrypted body
  * @property {() => Promise<any>} json     the whole decrypted body, parsed
  * @property {() => AsyncGenerator<string, void, void>} events
- *   For an event stream: the text of each `data:` event of the decrypted stream, up to `[DONE]`.
+ *   For an event stream: the text of each `data:` event of the decrypted stream, without `[DONE]`.
+ *   Where events have names (Responses, Messages, images), the JSON has the name as `type`.
+ *   When the model fails on the way, the gateway's error is an event like the others, and the
+ *   stream then ends without an exception.
  *   For an answer that is not a stream (`stream` is false: the gateway refused the request) it
  *   throws `not-a-stream` and leaves the body unread, for `text()` or `json()`.
+ *
+ * @callback Send
+ *   Send one request, encrypted to every verified key, and return the gateway's answer.
+ *
+ *   The answer is the gateway's, errors included: a wrong API key gives `status` 401 here, not an
+ *   exception. An exception means there is no authenticated answer.
+ * @param {object} payload  the request, as for a plain call of the route. It is sent as it is.
+ * @param {{signal?: AbortSignal}} [init]
+ * @returns {Promise<Answer>}
  */
 
 /** The codes of the format's refusals, each with this library's own text for it. */
@@ -475,7 +489,7 @@ export function createClientWithTrust(options, trust) {
     }
   }
 
-  // --- chat -----------------------------------------------------------------------------------------------
+  // --- requests -------------------------------------------------------------------------------------------
 
   /**
    * An answer that is not an encrypted answer. It is not authenticated: anyone on the path can
@@ -508,18 +522,11 @@ export function createClientWithTrust(options, trust) {
     return { code: error.code, body };
   }
 
-  /**
-   * Send one chat request, encrypted to every verified key, and return the gateway's answer.
-   *
-   * The answer is the gateway's, errors included: a wrong API key gives `status` 401 here, not an
-   * exception. An exception means there is no authenticated answer.
-   *
-   * @param {object} payload  the chat request, as for a plain call (`model`, `messages`, `stream`, ...)
-   * @param {{signal?: AbortSignal}} [init]
-   * @returns {Promise<ChatAnswer>}
-   */
-  async function chat(payload, init = {}) {
-    if (payload === null || typeof payload !== "object") throw new TypeError("the chat request is an object");
+  /** @param {string} path  one of `PATHS` @returns {Send} */
+  const to = (path) => (payload, init) => send(path, payload, init);
+
+  async function send(path, payload, init = {}) {
+    if (payload === null || typeof payload !== "object") throw new TypeError("the request is an object");
     const plaintext = utf8(JSON.stringify(payload));
     const { signal } = init;
 
@@ -540,11 +547,11 @@ export function createClientWithTrust(options, trust) {
       const sentTo = new Map([...keys].map(([kid, entry]) => [kid, entry.key]));
       const recipients = new Map([...sentTo].map(([kid, key]) => [kid, key.publicKey]));
       const ts = String(Math.floor(trust.now() / 1000));
-      const { document, contentKey } = await sealRequest(plaintext, recipients, ts);
+      const { document, contentKey } = await sealRequest(path, plaintext, recipients, ts);
       const kids = new Set(recipients.keys());
       let response;
       try {
-        response = await fetcher(endpoint + PATH, {
+        response = await fetcher(endpoint + path, {
           method: "POST",
           // Nothing the application adds can change the content type or the nonce.
           headers: await requestHeaders({ "content-type": CONTENT_TYPE, "x-kubetee-e2ee-nonce": nonce }),
@@ -624,7 +631,7 @@ export function createClientWithTrust(options, trust) {
       yield body;
     };
 
-  /** @returns {ChatAnswer} */
+  /** @returns {Answer} */
   function answer(meta, stream, source, sentTo) {
     // `meta.kid` is one of the keys the request was encrypted to: `readMeta` refuses any other.
     const instance = /** @type {VerifiedKey} */ (sentTo.get(meta.kid));
@@ -729,10 +736,23 @@ export function createClientWithTrust(options, trust) {
   return {
     /** The gateway name this client accepts keys for. */
     gateway,
-    chat,
+    /** Chat completions: `POST /v1/chat/completions`. */
+    chat: to(PATHS.chat),
+    /** Responses: `POST /v1/responses`. The gateway takes it encrypted only with `"store": false`. */
+    responses: to(PATHS.responses),
+    /** Anthropic Messages: `POST /v1/messages`. */
+    messages: to(PATHS.messages),
+    /** Embeddings: `POST /v1/embeddings`. */
+    embeddings: to(PATHS.embeddings),
+    /** Decisions: `POST /v1/decisions`. */
+    decisions: to(PATHS.decisions),
+    /** Decisions in the System One form: `POST /v1/systemone`. */
+    systemone: to(PATHS.systemone),
+    /** Image generation: `POST /v1/images/generations`. */
+    images: to(PATHS.images),
     /**
      * Attest the gateway now: get an envelope for a new nonce and run every check. Returns what
-     * was verified. `chat` does this by itself when it holds no key.
+     * was verified. Every request does this by itself when the client holds no key.
      * @param {{signal?: AbortSignal}} [init]
      * @returns {Promise<VerifiedKey>}
      */
