@@ -74,7 +74,8 @@ export const ROUTES = {
     answer: (r) => ({ created: NOW, data: [{ b64_json: b64(utf8(`image of ${r.prompt}`)) }] }),
     stream: (r) => [
       named({ type: "image_generation.partial_image", partial_image_index: 0, b64_json: b64(utf8("half an image")) }),
-      named({ type: "image_generation.completed", b64_json: b64(utf8(`image of ${r.prompt}`)) }),
+      // The gateway's form for a model that fails on the way: no name, no `type`, and a proper end.
+      r.prompt === "fail" ? `data: ${JSON.stringify({ error: { message: "the model failed", code: "500" } })}\n\n` : named({ type: "image_generation.completed", b64_json: b64(utf8(`image of ${r.prompt}`)) }),
     ],
   },
 };

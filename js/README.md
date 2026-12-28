@@ -59,7 +59,9 @@ try {
   } else {
     console.log("answered by", stream.modelGroup);
     for await (const event of stream.events()) {
-      render(JSON.parse(event).choices[0]?.delta?.content ?? "");
+      const part = JSON.parse(event);
+      if (part.error) throw new Error(part.error.message);   // the model failed on the way: the answer is incomplete
+      render(part.choices[0]?.delta?.content ?? "");
     }
   }
 } catch (error) {
@@ -84,6 +86,11 @@ answer; `text()` and `json()` still give the gateway's error. For a stream that
 was cut, between two events or in the middle of one, `events()` gives what
 arrived and then throws `stream-cut`: what arrived is authentic, the answer is
 incomplete.
+
+**A model can also fail in the middle of a stream.** The gateway then sends its
+error as an event and ends the stream properly, so `events()` hands the error out
+like any other event and does not throw. Look for it, or for the event that ends a
+complete answer: see [Errors inside a stream](#errors-inside-a-stream).
 
 `chat(payload, { signal })` takes an `AbortSignal`; it stops every call the
 library makes for that request, the two public sources included. Several
@@ -116,7 +123,7 @@ answer; everything said about `chat` above holds for each.
 | `embeddings` | `POST /v1/embeddings` | no |
 | `decisions` | `POST /v1/decisions` | no |
 | `systemone` | `POST /v1/systemone` | no |
-| `images` | `POST /v1/images/generations` | where the model does |
+| `images` | `POST /v1/images/generations` | yes |
 
 ```js
 const answer = await kubetee.responses({ model: "<a model of the gateway>", store: false, input: "Hello" });
@@ -127,19 +134,36 @@ const vectors = await kubetee.embeddings({ model: "<an embedding model>", input:
   and your server, which holds the API key, could fetch it in clear. The gateway
   answers any other request with status 400 and the code `kubetee_e2ee_store`.
   That includes `"background": true` and the members `extra_body`, `kwargs` and
-  `additional_drop_params`. The library adds nothing by itself.
+  `additional_drop_params`. The library adds nothing by itself. An answer that is
+  not kept cannot be continued with `previous_response_id`: send the earlier items
+  again in `input`.
+- **`messages`: add `"store": false` as well if nothing may be kept.** The gateway
+  may answer through an API of the model provider that keeps answers, and passes
+  the member on where that API has it. Your server cannot read such an answer.
 - **Named events.** `events()` gives the JSON of each event. On Responses,
-  Messages and images it holds the event's name as `type`.
+  Messages and images it holds the event's name as `type`; an error on the way may
+  have none.
 - **`images` does not say which model answered.** `answer.modelGroup` is
   `undefined`; `answer.headers["x-litellm-model-id"]` names the row that
   answered. Ask for `"response_format": "b64_json"`: an image behind a `url` is
-  fetched from elsewhere, outside this encryption.
-- **Size.** The library reads an answer of up to 64 MiB, as it arrives
-  encrypted. A larger one fails with `transport`, after it was made and billed. For
-  embeddings of 4,096 numbers that is about 700 texts in one request, or about
-  2,200 with `"encoding_format": "base64"`.
+  fetched from elsewhere, outside this encryption. With `"stream": true` the image
+  comes in an `image_generation.completed` event, also from a model that makes it
+  in one piece.
+- **Size.** An answer that is not a stream may have up to 64 MiB as it arrives,
+  which is about 48 MiB of JSON. A larger one fails with `transport`, after it was
+  made and billed. Split a very large request for embeddings, or ask for
+  `"encoding_format": "base64"`.
 - **A request is for one route.** Its path is part of what is encrypted: your
   server cannot send it to another route.
+
+### Errors inside a stream
+
+| Method | The model failed | The answer ended |
+|---|---|---|
+| `chat` | an event with the member `error` | a `finish_reason` in the last choices |
+| `responses` | `type` is `error` or `response.failed` | `type` is `response.completed`, or `response.incomplete` at a limit |
+| `messages` | `type` is `error` | `type` is `message_stop` |
+| `images` | an event with the member `error`, without `type` | `type` is `image_generation.completed` |
 
 ## Options of `createClient`
 
@@ -201,7 +225,8 @@ the models a browser can reach, limit them on the API key at the gateway.
 
 That a request was made and when, its size to within 256 bytes, the HTTP status,
 which route was called, which model answered and what it cost (the gateway sends
-both in clear so that you can bill), and the number and timing of stream events. It holds the API key,
+both in clear so that you can bill; for an image the cost can also show how many
+were made, or in what size), and the number and timing of stream events. It holds the API key,
 so it can make requests of its own, refuse or delay a request, cut a stream
 (the page notices), or send a request document a second time within five minutes
 (the gateway then answers again, and bills the key again; the server cannot read

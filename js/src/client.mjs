@@ -102,6 +102,8 @@ export const PINNED_TRUST = Object.freeze({
  * @property {() => AsyncGenerator<string, void, void>} events
  *   For an event stream: the text of each `data:` event of the decrypted stream, without `[DONE]`.
  *   Where events have names (Responses, Messages, images), the JSON has the name as `type`.
+ *   When the model fails on the way, the gateway's error is an event like the others, and the
+ *   stream then ends without an exception.
  *   For an answer that is not a stream (`stream` is false: the gateway refused the request) it
  *   throws `not-a-stream` and leaves the body unread, for `text()` or `json()`.
  *

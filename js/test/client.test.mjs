@@ -176,6 +176,22 @@ test("streams with named events are decrypted as they arrive", async () => {
   assert.equal(atob(events[1].b64_json), "image of a cat");
 });
 
+test("an error in the middle of a stream is handed out as an event", async () => {
+  const answer = await clientFor(world).images({ model: "example-model", stream: true, prompt: "fail" });
+  const events = [];
+  for await (const event of answer.events()) events.push(JSON.parse(event));
+  assert.equal(events.length, 2);
+  assert.equal(events[0].type, "image_generation.partial_image");
+  assert.equal(events[1].error.message, "the model failed");
+});
+
+test("an answer is read up to 64 MiB and no further", async () => {
+  const answering = (size) => inTheMiddle(world, { request: (url, init) => init.method === "POST" && new Response(new Uint8Array(size).fill(0x20), { headers: { "content-type": "application/kubetee-e2ee+json" } }) });
+  const limit = 64 * 1024 * 1024;
+  await refused(clientFor(world, { fetch: answering(limit) }).embeddings({ model: "example-model", input: "x" }), "response", /not a JSON document/); // read to its end
+  await refused(clientFor(world, { fetch: answering(limit + 1) }).embeddings({ model: "example-model", input: "x" }), "transport", /larger than this client reads/);
+});
+
 test("a request that is moved to another route does not open there", async () => {
   for (const [method, path, request] of EVERY_ROUTE) {
     const other = path === "/v1/messages" ? "/v1/chat/completions" : "/v1/messages";
@@ -526,14 +542,22 @@ test("two checks at once cannot bring an older published list back", async () =>
   const previous = await world.referenceDocument((document) => (document.version = current.version - 1));
   let reads = 0;
   let lists = 0;
-  let firstAsksForList, secondIsDone;
+  let firstReads, secondReads, firstAsksForList, secondIsDone;
+  const firstHasRead = new Promise((resolve) => (firstReads = resolve));
+  const secondHasRead = new Promise((resolve) => (secondReads = resolve));
   const firstAskedForList = new Promise((resolve) => (firstAsksForList = resolve));
   const secondDone = new Promise((resolve) => (secondIsDone = resolve));
   const client = clientFor(world, {
     publicFetch: async (url) => {
       if (String(url) === REFERENCE_URL) {
         reads += 1;
-        if (reads === 1) return new Response(JSON.stringify(previous));
+        if (reads === 1) {
+          firstReads();
+          // Until the second has asked too: it would use the copy the first holds otherwise.
+          await secondHasRead;
+          return new Response(JSON.stringify(previous));
+        }
+        secondReads();
         await firstAskedForList;
         return new Response(JSON.stringify(current));
       }
@@ -546,6 +570,7 @@ test("two checks at once cannot bring an older published list back", async () =>
     },
   });
   const first = client.verify();
+  await firstHasRead;
   const second = client.verify();
   assert.equal((await second).referenceVersion, current.version);
   secondIsDone();
