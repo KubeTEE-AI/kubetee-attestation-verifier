@@ -114,6 +114,22 @@ fn run_raw(
             raw.as_object_mut().unwrap().remove("appraisal");
         }
     }
+    verify_raw(
+        &raw,
+        pinned_jwks,
+        expected_issuer,
+        expected_profile,
+        now_iso,
+    )
+}
+
+fn verify_raw(
+    raw: &Value,
+    pinned_jwks: Option<Value>,
+    expected_issuer: &str,
+    expected_profile: &str,
+    now_iso: Option<&str>,
+) -> kv::Verdict {
     let envelope = kv::parse_envelope(&raw.to_string()).expect("v2 envelope parses");
     let reference = json(REFERENCE);
     let policy = pinned_jwks.as_ref().map(|jwks| kv::EarVerificationPolicy {
@@ -123,7 +139,7 @@ fn run_raw(
     });
     let leaf = tls_leaf();
     kv::verify(&kv::VerifyInput {
-        raw: &raw,
+        raw,
         envelope: &envelope,
         ark_pem: Some(ARK),
         ask_pem: Some(ASK),
@@ -158,6 +174,16 @@ fn run_claims(claims: &Value) -> kv::Verdict {
     )
 }
 
+/// The report line of a present EAR when the caller gave no policy.
+const SKIP_NO_POLICY: &str = "SKIP trustee-ear token present, not checked: no policy given";
+
+fn without_ear_line(report: &str) -> Vec<&str> {
+    report
+        .lines()
+        .filter(|line| !line.contains(" trustee-ear"))
+        .collect()
+}
+
 fn assert_ear_rejected(verdict: &kv::Verdict) {
     let report = verdict.report();
     assert!(
@@ -177,11 +203,69 @@ fn absent_appraisal_remains_optional() {
     );
 }
 
+/// Without a policy the caller asked nothing about the EAR: a present token is
+/// named as not checked, and every other line, the verdict included, is the
+/// one the same evidence gets without the token.
 #[test]
-fn present_ear_without_an_external_policy_fails_closed() {
-    let verdict = run(Some(&live_token()), None, Some(NOW));
-    assert_ear_rejected(&verdict);
-    assert!(verdict.report().contains("policy"), "{}", verdict.report());
+fn present_ear_without_a_policy_is_skipped_and_changes_no_other_line() {
+    let absent = run(None, None, Some(NOW)).report();
+    // The token is not read, so a token no policy would accept is no different.
+    for token in [live_token(), "not-a-jws".to_string()] {
+        let present = run(Some(&token), None, Some(NOW)).report();
+        assert!(
+            present.lines().any(|line| line == SKIP_NO_POLICY),
+            "a present EAR without a policy must be named as not checked:\n{present}"
+        );
+        assert_eq!(without_ear_line(&present), without_ear_line(&absent));
+        assert!(
+            common::only_v11_capture_age_failures(&present),
+            "the EAR must add no failure:\n{present}"
+        );
+    }
+}
+
+/// The skip is for a token, not for whatever stands in its place.
+#[test]
+fn malformed_appraisal_without_a_policy_still_rejects() {
+    for appraisal in [
+        json!("not-an-object"),
+        json!([]),
+        json!({"ear_token": null}),
+        json!({"ear_token": 1}),
+        json!({"ear_token": {"token": live_token()}}),
+    ] {
+        let mut raw = live_raw();
+        raw["appraisal"] = appraisal.clone();
+        let verdict = verify_raw(&raw, None, ISSUER, PROFILE, Some(NOW));
+        assert_ear_rejected(&verdict);
+        println!("{appraisal}: {}", verdict.report());
+    }
+}
+
+/// The caller gave a policy, so the check runs: a token that does not satisfy
+/// it is a FAIL, never the skip of a run without a policy.
+#[test]
+fn present_ear_with_a_policy_is_never_skipped() {
+    let policy = || Some(json(LIVE_JWKS));
+    let wrong_key = || Some(jwks(ATTACKER_SEED, None));
+    for (name, token, keys, issuer, profile) in [
+        ("wrong key", live_token(), wrong_key(), ISSUER, PROFILE),
+        ("no key", live_token(), Some(json!({})), ISSUER, PROFILE),
+        ("wrong issuer", live_token(), policy(), "other", PROFILE),
+        ("wrong profile", live_token(), policy(), ISSUER, "other"),
+        ("empty issuer", live_token(), policy(), "", PROFILE),
+        ("no JWS", "not-a-jws".to_string(), policy(), ISSUER, PROFILE),
+        ("empty token", String::new(), policy(), ISSUER, PROFILE),
+    ] {
+        let verdict = run_raw(live_raw(), Some(&token), keys, issuer, profile, Some(NOW));
+        let report = verdict.report();
+        assert!(
+            !verdict.pass
+                && report.contains("FAIL trustee-ear")
+                && !report.contains("SKIP trustee-ear"),
+            "{name}: a given policy must be enforced:\n{report}"
+        );
+    }
 }
 
 #[test]
@@ -651,11 +735,15 @@ fn fixture_path(name: &str) -> String {
 }
 
 fn verifier_command(evidence_name: &str) -> Command {
+    verifier_command_for(&fixture_path(evidence_name))
+}
+
+fn verifier_command_for(evidence_path: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kubetee-attestation-verifier"));
     command.args([
         "verify",
         "--evidence",
-        &fixture_path(evidence_name),
+        evidence_path,
         "--kds=false",
         "--amd-crl",
         concat!(
@@ -676,17 +764,55 @@ fn verifier_command(evidence_name: &str) -> Command {
     command
 }
 
+/// The CLI verdict and exit code with a token and no `--ear-*` option are those
+/// of the same evidence without the token.
 #[test]
-fn cli_present_ear_without_policy_fails_closed() {
-    let output = verifier_command("live_evidence_v11.json")
+fn cli_present_ear_without_policy_is_skipped() {
+    let mut raw = live_raw();
+    raw.as_object_mut().unwrap().remove("appraisal");
+    let path = std::env::temp_dir().join(format!("kubetee-no-ear-{}.json", std::process::id()));
+    std::fs::write(&path, raw.to_string()).expect("write evidence without an EAR");
+    let absent = verifier_command_for(&path.display().to_string())
         .output()
         .expect("run verifier CLI");
-    assert_eq!(output.status.code(), Some(1));
+    let _ = std::fs::remove_file(&path);
+    let present = verifier_command("live_evidence_v11.json")
+        .output()
+        .expect("run verifier CLI");
+    let absent_stdout = String::from_utf8_lossy(&absent.stdout);
+    let present_stdout = String::from_utf8_lossy(&present.stdout);
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("FAIL trustee-ear"),
-        "stdout: {}",
-        String::from_utf8_lossy(&output.stdout)
+        present_stdout.lines().any(|line| line == SKIP_NO_POLICY),
+        "stdout: {present_stdout}"
     );
+    assert_eq!(
+        without_ear_line(&present_stdout),
+        without_ear_line(&absent_stdout)
+    );
+    assert_eq!(present.status.code(), absent.status.code());
+}
+
+#[test]
+fn cli_wrong_pinned_policy_fails_closed() {
+    for (issuer, profile) in [("other", PROFILE), (ISSUER, "other")] {
+        let output = verifier_command("live_evidence_v11.json")
+            .args([
+                "--ear-jwks",
+                &fixture_path("trustee_as_jwks_v11.json"),
+                "--ear-issuer",
+                issuer,
+                "--ear-profile",
+                profile,
+            ])
+            .output()
+            .expect("run verifier CLI");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "stdout: {stdout}");
+        assert!(
+            stdout.contains("FAIL trustee-ear") && !stdout.contains("SKIP trustee-ear"),
+            "stdout: {stdout}"
+        );
+    }
 }
 
 #[test]

@@ -91,7 +91,9 @@ enum Cmd {
         #[arg(long, conflicts_with = "signing_key")]
         no_reference_signature: bool,
         /// Local externally pinned Trustee Attestation Service JWKS JSON.
-        /// Required together with --ear-issuer and --ear-profile when an EAR is present.
+        /// Given together with --ear-issuer and --ear-profile: an EAR in the
+        /// evidence must then satisfy all three. Without them an EAR is not
+        /// checked and `trustee-ear` is a SKIP line.
         #[arg(long, requires_all = ["ear_issuer", "ear_profile"])]
         ear_jwks: Option<PathBuf>,
         /// Exact expected EAR issuer. Never inferred from the token.
