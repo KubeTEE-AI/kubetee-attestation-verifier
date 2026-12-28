@@ -70,6 +70,12 @@ flags are mutually exclusive (exit code `2`).
 cargo build --release
 ```
 
+The examples below call the command by its name. To install it:
+
+```bash
+cargo install --locked --path .
+```
+
 Pure-Rust crypto (`crypto_nossl`) — **no OpenSSL**, so it builds on macOS-ARM
 (this is what the SayGM / Chutes verifiers require).
 
@@ -293,9 +299,14 @@ kubetee-attestation-verifier inspect evidence.json
 
 ## Verify the backend that served a request
 
-A request that carries the header `X-KubeTEE-Nonce: <64 hex characters>` gets
-the serving TDX backend's fresh evidence back in the response header
-`X-KubeTEE-Backend-Evidence`: base64url of a JSON object (schema
+This section is for a model that runs on a KubeTEE TDX backend. The models of
+`llm.kubetee.ai` run at outside providers today, so its answers carry no such
+evidence, and step 1 below stops at `the response carries no backend evidence`.
+The command reads the schema `kubetee.tdx-evidence/1` only.
+
+When a TDX backend serves a request that carries the header
+`X-KubeTEE-Nonce: <64 hex characters>`, its fresh evidence comes back in the
+response header `X-KubeTEE-Backend-Evidence`: base64url of a JSON object (schema
 `kubetee.tdx-evidence/1`) with the raw TDX quote, the event log, the statement
 the quote commits and the keyset. The backend mints the quote for that nonce:
 its report data is `SHA-256(statement)` followed by the 32 nonce bytes.
@@ -431,8 +442,8 @@ How to read the lines that are not `PASS`:
   machine: any such platform that launches the same measurements passes. The
   line prints the PIID Intel certified for this quote so that you can compare
   it yourself. `--require-tdx-machine-identity` turns this line into a FAIL;
-  with the registry published today (revision 7 carries no `machine_identity`
-  in any record) that flag fails every run. When a record does pin machines
+  with the registry published today (no record carries `machine_identity`)
+  that flag fails every run. When a record does pin machines
   the line is `PASS tdx-machine-identity platform_instance_id allowlisted …`,
   or a FAIL for an unlisted or revoked PIID.
 * **`UNPROVEN backend-deployment-config`.** `MRCONFIGID` is the SHA-384 of the
@@ -966,17 +977,15 @@ Not checked, or checked less than you might assume:
   between you and Intel, someone can therefore choose the older of two
   still-valid Intel evaluations. The TCB status reported is the status under
   the evaluation that was presented.
-* **Known upcoming change (2026-12-08).** Intel serves two TCB evaluations for
+* **Two TCB evaluations (2026-12-08).** Intel serves two TCB evaluations for
   this platform family (FMSPC `00a06d080000`): the default `update=standard`
   is evaluation 20, `update=early` is evaluation 22. The verifier fetches the
   default. On 2026-12-17 the default was still evaluation 20, and it rated the
-  live backend `UpToDate` (the `verify-backend` run above). Evaluation 22 rates the captured machines `OutOfDate`; evaluation
-  20 rates them `UpToDate`. The default stays `UpToDate` only (decision of
-  2026-12-08), and KubeTEE will update the TDX hosts before Intel makes 22 the
-  default. If a host is still unpatched when that happens, its
-  identity-bearing record fails with `TCB status OutOfDate is not accepted`;
-  a caller who accepts that risk knowingly can pass
-  `--tdx-accept-tcb-status OutOfDate` until the host is updated.
+  backend `UpToDate` (the `verify-backend` run above). Evaluation 22 rates the
+  captured machines `OutOfDate`. By default the verifier accepts `UpToDate`
+  only, so a quote that Intel rates `OutOfDate` fails with
+  `TCB status OutOfDate is not accepted`. A caller who accepts that risk
+  knowingly can pass `--tdx-accept-tcb-status OutOfDate`.
 * **PCE ID.** The `pceId` of the TCB info is not compared with the PCE ID of
   the PCK certificate. Intel's own verification library compares them.
 * **TCB signing certificate.** The certificate that signed the TCB info and QE
@@ -1038,10 +1047,9 @@ Not checked, or checked less than you might assume:
 ## Provenance
 
 This crate is `sev = "=9.0.0"` with `default-features = false,
-features = ["snp", "crypto_nossl"]` — pure-Rust, no OpenSSL. The
-`virtee/sev` `9.0.0` release has no git tag yet (the repo's release list
-still shows `v.8.0.0`), so the source↔publish binding is content + checksum,
-reproducible by anyone:
+features = ["snp", "crypto_nossl"]` — pure-Rust, no OpenSSL. The upstream tag
+`v9.0.0` (2026-12-07) points to the source commit below. The source↔publish
+binding is content + checksum, reproducible by anyone:
 
 * **Source commit:** `feaf142ec916c23e7658f088802921177ee290f9`
   ("Bump SEV to version 9.0.0", `virtee/sev` `main`).
@@ -1078,12 +1086,11 @@ public commit and is clean:
   `passwd`) → **0 hits**. The only network call (AMD KDS `cek/id` fetch in
   `util/cached_chain.rs`, reqwest) is `sev`-optional and **compiled out of
   this crate** — `sev` pulls zero network deps here (verified in `Cargo.lock`).
-* The missing git tag is tracked upstream as
-  [virtee/sev#423](https://github.com/virtee/sev/issues/423).
 
-Dependency policy: `use-latest-library-versions.mdc` — every dep is pinned
-exactly to the latest stable upstream release, re-checked on every manifest
-touch.
+Dependency policy: `Cargo.lock` is committed and CI builds with `--locked`, so
+every build uses the exact versions in it. `sev`, `dcap-qvl` and the
+dev-dependencies are also pinned exactly in `Cargo.toml`. When we touch a
+dependency, we take its newest stable release.
 
 ### `dcap-qvl` (Intel TDX quote verification)
 
