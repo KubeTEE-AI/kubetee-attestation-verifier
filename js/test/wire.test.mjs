@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import { fromBase64Url, fromHex, fromUtf8, toBase64Url, utf8, concat } from "../src/bytes.mjs";
 import { KubeTeeE2eeError } from "../src/errors.mjs";
-import { PATHS, StreamOpener, keyId, openDocument, pad, sealRequest, x25519FromSpki } from "../src/wire.mjs";
+import { MAX_DOCUMENT_BYTES, PATHS, StreamOpener, keyId, openDocument, pad, sealRequest, x25519FromSpki } from "../src/wire.mjs";
 
 const vector = JSON.parse(readFileSync(new URL("./vector.json", import.meta.url), "utf8"));
 const publicKey = fromBase64Url(vector.pod_public_key);
@@ -182,4 +182,35 @@ test("an event that never ends costs time in proportion to its size", async () =
   await refused(opener.end(), "stream-cut", /middle of an event/);
   const took = performance.now() - started;
   assert.ok(took < 3000, `took ${Math.round(took)} ms`);
+});
+
+const MIB = 1024 * 1024;
+
+test("a request may be as large as the gateway takes, and a larger one is refused before it is encrypted", async () => {
+  assert.equal(MAX_DOCUMENT_BYTES, 512 * MIB);
+  const keys = new Map([[vector.kid, publicKey]]);
+  const { document } = await sealRequest(PATHS.chat, new Uint8Array(24 * MIB), keys, vector.ts);
+  assert.ok(document.length > 32 * MIB);
+  // 384 MiB of content is 512 MiB of base64url, without what is around it. Only its length is looked at:
+  // an engine has no string for the document, and nothing here can be read.
+  const large = Object.freeze({ length: 384 * MIB });
+  await refused(sealRequest(PATHS.chat, large, keys, vector.ts), "request", /the document is over 512 MB/);
+});
+
+test("a request that the JavaScript engine has no room for is refused as too large", async (t) => {
+  const real = globalThis.btoa;
+  t.mock.method(globalThis, "btoa", (text) => {
+    if (text.length > 1000) throw new RangeError("Invalid string length");
+    return real(text);
+  });
+  await refused(sealRequest(PATHS.chat, new Uint8Array(2000), new Map([[vector.kid, publicKey]]), vector.ts), "request", /too large for this browser/);
+});
+
+test("a stream event is held up to 32 MiB, whatever the size of a request", async () => {
+  const opener = new StreamOpener(contentKey, kids);
+  const piece = utf8(`data: ${"x".repeat(MIB - 6)}`);
+  const more = utf8("x".repeat(MIB));
+  await opener.push(piece);
+  for (let held = 1; held < 32; held++) await opener.push(more);
+  await refused(opener.push(utf8("x")), "response", /a stream event is too large/);
 });

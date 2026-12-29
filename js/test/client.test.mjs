@@ -268,10 +268,16 @@ test("the relay example refuses a body over the format's limit and stops with it
   const relay = createRelay({ apiKey: "sk-test-not-a-key", gateway: "https://gateway.internal.test", fetch: upstream });
   const post = (body, headers = {}) =>
     new Request(`${ENDPOINT}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/kubetee-e2ee+json", "x-kubetee-e2ee-nonce": "ab".repeat(32), ...headers }, body });
-  // Over 16 MiB: refused before anything is sent on with the API key.
-  const large = await relay(post(new Uint8Array(16 * 1024 * 1024 + 1)));
-  assert.equal(large.status, 413);
+  // Over the gateway's 512 MB, as declared: refused before any of it is read or sent on with the API key.
+  const large = post("{}", { "content-length": String(512 * 1024 * 1024 + 1) });
+  assert.equal((await relay(large)).status, 413);
+  assert.equal(large.bodyUsed, false);
+  // Over a smaller limit of the application, counted as it arrives.
+  const small = createRelay({ apiKey: "sk-test-not-a-key", gateway: "https://gateway.internal.test", fetch: upstream, maxDocumentBytes: 1000 });
+  assert.equal((await small(post(new Uint8Array(1001)))).status, 413);
   assert.equal(calls.length, 0);
+  assert.equal((await small(post(new Uint8Array(1000)))).status, 200);
+  assert.equal(calls.pop().init.body.length, 1000);
   // A nonce that is not one is not passed on either.
   assert.equal((await relay(post("{}", { "x-kubetee-e2ee-nonce": "nope" }))).status, 400);
   assert.equal(calls.length, 0);

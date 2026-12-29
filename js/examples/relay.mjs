@@ -20,8 +20,8 @@
 // on the API key itself, at the gateway.
 
 const CONTENT_TYPE = "application/kubetee-e2ee+json";
-/** The largest request document the gateway takes (16 MiB). A larger one is not sent on. */
-const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+/** The largest request document the gateway takes (512 MB). A larger one is not sent on. */
+const MAX_DOCUMENT_BYTES = 512 * 1024 * 1024;
 const NONCE = /^[0-9a-f]{64}$/;
 /** The routes on which the gateway takes an encrypted request. Take out what your page does not use. */
 const ROUTES = [
@@ -74,12 +74,13 @@ const RESPONSE_HEADERS = [
 ];
 
 /**
- * @param {{apiKey: string, gateway?: string, fetch?: typeof fetch}} options
+ * @param {{apiKey: string, gateway?: string, fetch?: typeof fetch, maxDocumentBytes?: number}} options
  *   `gateway` is the gateway's base URL; `apiKey` is the application's KubeTEE API key, which stays
- *   on the server.
+ *   on the server. `maxDocumentBytes`: this relay holds a request in memory, up to twice its size,
+ *   before it sends it on. Set what your page needs: 180_000_000 carries requests of about 128 MB.
  * @returns {(request: Request) => Promise<Response>}
  */
-export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch = globalThis.fetch }) {
+export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch = globalThis.fetch, maxDocumentBytes = MAX_DOCUMENT_BYTES }) {
   const passThrough = (upstream) => {
     const headers = new Headers({ "cache-control": "no-store" });
     for (const name of RESPONSE_HEADERS) {
@@ -111,7 +112,7 @@ export function createRelay({ apiKey, gateway = "https://llm.kubetee.ai", fetch 
       }
       const nonce = request.headers.get("x-kubetee-e2ee-nonce") ?? "";
       if (!NONCE.test(nonce)) return new Response("bad nonce", { status: 400 });
-      const body = await readUpTo(request, MAX_DOCUMENT_BYTES);
+      const body = await readUpTo(request, maxDocumentBytes);
       if (body === null) return new Response("the request is too large", { status: 413 });
       const upstream = await fetch(gateway + route, {
         method: "POST",
