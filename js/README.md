@@ -208,8 +208,12 @@ What a relay must do, whatever it is written in:
   for `messages`; they travel in clear.
 - Pass only the routes your page uses. Each one lets a browser spend your API key
   in another way.
-- Refuse a body over 16 MiB (the gateway's limit) before sending anything on,
-  and stop the call to the gateway when the browser goes away.
+- Refuse a body over a limit of your own before sending anything on, and stop the
+  call to the gateway when the browser goes away. The example takes 16 MiB (about
+  12 MiB of JSON); `maxDocumentBytes` raises it, up to the gateway's 512 MB
+  (536,870,912 bytes). It holds a request in memory, up to twice its size, so
+  raise it only behind your own check of who is calling (see
+  [Large requests](#large-requests)).
 - Return the gateway's status, body and `Content-Type` as they are, without
   buffering a stream. **A 409 answer goes back to the page as it is**: it is how
   the page learns the key of another gateway instance, and the page sends the
@@ -220,6 +224,26 @@ is signed in, how much they may spend, how often they may call): without them,
 anyone who can reach the route spends your API key. The relay cannot see which
 model a request asks for, because the name is inside the ciphertext; to limit
 the models a browser can reach, limit them on the API key at the gateway.
+
+## Large requests
+
+A request may be as large as a plain one: the gateway takes a document of up to
+512 MB with a usable API key. The document is a third larger than the JSON in it,
+so that is about 384 MB of JSON; the model's provider can have a smaller limit.
+The library checks the size before it encrypts, and throws (`request`) when it is
+too large, or when the browser has no room for it. A relay in between has a limit
+of its own.
+
+- **Memory and time.** The page holds the request several times over while it is
+  encrypted. On a laptop, Chrome took 10 seconds for a document of 512 MB and 3
+  for one of 171 MB (128 MB of JSON). Node took about as long, with 5 GB and
+  2.2 GB of memory.
+- **Refusals in front of the encryption layer.** Over 1 MB the gateway checks the
+  API key and the free memory before it reads the request. What it refuses there
+  is a plain answer, which the library reports as `plain-answer`: a wrong key, an
+  upload that took more than 60 seconds, too many large requests at once.
+- **A second upload.** An instance whose key the page does not hold yet answers
+  409 after it has read the request, and the library sends it again.
 
 ## What your server still sees
 

@@ -32,8 +32,13 @@ export const PATHS = Object.freeze({
 });
 /** The gateway refuses a request with more recipients. */
 export const MAX_RECIPIENTS = 16;
-/** The gateway refuses a larger request document. */
-export const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+/**
+ * The gateway refuses a larger request document: 512 MB, as for a plain request. It carries about 384 MB
+ * of JSON. A gateway with less memory may take less, and answers that itself.
+ */
+export const MAX_DOCUMENT_BYTES = 512 * 1024 * 1024;
+/** The most of one stream event that is held, in characters. An event is a few kilobytes. */
+const MAX_EVENT_LENGTH = 32 * 1024 * 1024;
 
 const SPKI_PREFIX = fromHex("302a300506032b656e032100");
 const PKCS8_PREFIX = fromHex("302e020100300506032b656e04220420");
@@ -110,9 +115,11 @@ async function hpkeSeal(recipient, info, plaintext, ephemeral) {
 
 // --- padding -------------------------------------------------------------------------------------------
 
+const paddedLength = (length, block) => length + 1 + ((block - ((length + 1) % block)) % block);
+
 /** The content, one byte 0x80, then zero bytes up to the next multiple of the block. */
 export function pad(content, block = PAD_BLOCK) {
-  const out = new Uint8Array(content.length + 1 + ((block - ((content.length + 1) % block)) % block));
+  const out = new Uint8Array(paddedLength(content.length, block));
   out.set(content);
   out[content.length] = 0x80;
   return out;
@@ -173,17 +180,24 @@ export async function sealRequest(path, plaintext, keys, ts, fixed = {}) {
     const wrapped = await hpkeSeal(publicKey, utf8(`${VERSION} key ${kid}`), contentKey, fixed.ephemeral?.[kid]);
     recipients.push({ kid, wk: toBase64Url(wrapped) });
   }
+  // Only ASCII without a backslash, as the gateway requires: key ids are hex, the rest is base64url.
+  const write = (ct) => JSON.stringify({ v: VERSION, ts, recipients, ct });
+  // The size is known before anything is encrypted: a request that is too large costs no memory.
+  if (write("").length + Math.ceil(((paddedLength(plaintext.length, PAD_BLOCK) + 16) * 4) / 3) > MAX_DOCUMENT_BYTES) {
+    fail("request", "the request is too large to be sent encrypted (the document is over 512 MB)");
+  }
   const key = await hkdf(contentKey, ZERO_SALT, utf8(`${VERSION} request key`), 32);
   const iv = await hkdf(contentKey, ZERO_SALT, utf8(`${VERSION} request iv`), 12);
   const aad = utf8(`${VERSION}\nrequest\nPOST\n${path}\n${ts}`);
   const imported = await subtle.importKey("raw", key, "AES-GCM", false, ["encrypt"]);
-  const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad, tagLength: 128 }, imported, pad(plaintext)));
-  // Only ASCII without a backslash, as the gateway requires: key ids are hex, the rest is base64url.
-  const document = JSON.stringify({ v: VERSION, ts, recipients, ct: toBase64Url(ct) });
-  if (document.length > MAX_DOCUMENT_BYTES) {
-    fail("request", "the request is too large to be sent encrypted (the document is over 16 MiB)");
+  try {
+    const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad, tagLength: 128 }, imported, pad(plaintext)));
+    return { document: write(toBase64Url(ct)), contentKey };
+  } catch (error) {
+    // What an engine throws when it has no string or no memory of that length.
+    if (error instanceof RangeError) fail("request", "the request is too large for this browser to encrypt");
+    throw error;
   }
-  return { document, contentKey };
 }
 
 // --- the answer -----------------------------------------------------------------------------------------
@@ -391,7 +405,7 @@ export class StreamOpener {
     }
     const blocks = this.splitter.push(text);
     // An event of megabytes is not this format; bound what is held and what is opened.
-    if (this.splitter.held > 2 * MAX_DOCUMENT_BYTES || blocks.some((block) => block.length > 2 * MAX_DOCUMENT_BYTES)) {
+    if (this.splitter.held > MAX_EVENT_LENGTH || blocks.some((block) => block.length > MAX_EVENT_LENGTH)) {
       fail("response", "a stream event is too large");
     }
     const pieces = [];
