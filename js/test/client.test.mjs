@@ -268,16 +268,32 @@ test("the relay example refuses a body over the format's limit and stops with it
   const relay = createRelay({ apiKey: "sk-test-not-a-key", gateway: "https://gateway.internal.test", fetch: upstream });
   const post = (body, headers = {}) =>
     new Request(`${ENDPOINT}/v1/chat/completions`, { method: "POST", headers: { "content-type": "application/kubetee-e2ee+json", "x-kubetee-e2ee-nonce": "ab".repeat(32), ...headers }, body });
-  // Over the gateway's 512 MB, as declared: refused before any of it is read or sent on with the API key.
-  const large = post("{}", { "content-length": String(512 * 1024 * 1024 + 1) });
+  const relayUpTo = (maxDocumentBytes) =>
+    createRelay({ apiKey: "sk-test-not-a-key", gateway: "https://gateway.internal.test", fetch: upstream, maxDocumentBytes });
+  // The relay does not know who is calling, so it takes 16 MiB unless the application says more. What declares
+  // more is refused before any of it is read, or sent on with the API key.
+  const declared = (size) => post("{}", { "content-length": String(size) });
+  const large = declared(16 * 1024 * 1024 + 1);
   assert.equal((await relay(large)).status, 413);
   assert.equal(large.bodyUsed, false);
-  // Over a smaller limit of the application, counted as it arrives.
-  const small = createRelay({ apiKey: "sk-test-not-a-key", gateway: "https://gateway.internal.test", fetch: upstream, maxDocumentBytes: 1000 });
-  assert.equal((await small(post(new Uint8Array(1001)))).status, 413);
+  assert.equal((await relayUpTo(512 * 1024 * 1024)(declared(512 * 1024 * 1024 + 1))).status, 413);
   assert.equal(calls.length, 0);
-  assert.equal((await small(post(new Uint8Array(1000)))).status, 200);
-  assert.equal(calls.pop().init.body.length, 1000);
+  assert.equal((await relayUpTo(512 * 1024 * 1024)(declared(16 * 1024 * 1024 + 1))).status, 200);
+  assert.equal(calls.pop().init.body.length, 2);
+  // Without a length, counted as it arrives, in pieces of any size.
+  const inPieces = (size) => {
+    let sent = 0;
+    const body = new ReadableStream({ pull: (to) => (sent === size ? to.close() : to.enqueue(Uint8Array.of(sent++ % 251))) });
+    return new Request(post("{}"), { body, duplex: "half" });
+  };
+  assert.equal((await relayUpTo(9000)(inPieces(9001))).status, 413);
+  assert.equal(calls.length, 0);
+  assert.equal((await relayUpTo(9000)(inPieces(9000))).status, 200);
+  assert.deepEqual([...calls.pop().init.body], Array.from({ length: 9000 }, (_, at) => at % 251));
+  // A limit that is none (NaN is over nothing) is refused, and so is one over the gateway's.
+  for (const wrong of [NaN, 0, -1, 1.5, Infinity, "1000", null, 512 * 1024 * 1024 + 1]) {
+    assert.throws(() => relayUpTo(wrong), /maxDocumentBytes/, String(wrong));
+  }
   // A nonce that is not one is not passed on either.
   assert.equal((await relay(post("{}", { "x-kubetee-e2ee-nonce": "nope" }))).status, 400);
   assert.equal(calls.length, 0);

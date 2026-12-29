@@ -208,10 +208,12 @@ What a relay must do, whatever it is written in:
   for `messages`; they travel in clear.
 - Pass only the routes your page uses. Each one lets a browser spend your API key
   in another way.
-- Refuse a body over the gateway's limit, 512 MB (536,870,912 bytes), before
-  sending anything on, and stop the call to the gateway when the browser goes
-  away. The example holds a request in memory, up to twice its size: set
-  `maxDocumentBytes` to what your page needs (see [Large requests](#large-requests)).
+- Refuse a body over a limit of your own before sending anything on, and stop the
+  call to the gateway when the browser goes away. The example takes 16 MiB (about
+  12 MiB of JSON); `maxDocumentBytes` raises it, up to the gateway's 512 MB
+  (536,870,912 bytes). It holds a request in memory, up to twice its size, so
+  raise it only behind your own check of who is calling (see
+  [Large requests](#large-requests)).
 - Return the gateway's status, body and `Content-Type` as they are, without
   buffering a stream. **A 409 answer goes back to the page as it is**: it is how
   the page learns the key of another gateway instance, and the page sends the
@@ -229,7 +231,8 @@ A request may be as large as a plain one: the gateway takes a document of up to
 512 MB with a usable API key. The document is a third larger than the JSON in it,
 so that is about 384 MB of JSON; the model's provider can have a smaller limit.
 The library checks the size before it encrypts, and throws (`request`) when it is
-too large, or when the browser has no room for it.
+too large, or when the browser has no room for it. A relay in between has a limit
+of its own.
 
 - **Memory and time.** The page holds the request several times over while it is
   encrypted. On a laptop, Chrome took 10 seconds for a document of 512 MB and 3
